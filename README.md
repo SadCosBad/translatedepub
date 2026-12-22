@@ -1,0 +1,98 @@
+# Chapterbound
+
+A browser extension (Chrome, Edge, Brave, and Firefox) that turns web pages and long, multi-chapter web novels into EPUB books. It can translate every chapter into the language you choose using Google Gemini's **free** API tier.
+
+Example: open the chapter list of a Chinese web novel, click the extension, choose English, and you get an English EPUB.
+
+## Install
+
+### Chrome / Edge / Brave
+1. Unzip `chapterbound.zip` somewhere you'll keep it (for example `Documents/chapterbound`).
+2. Open `chrome://extensions` (Edge: `edge://extensions`).
+3. Turn on **Developer mode** (top right).
+4. Click **Load unpacked** and pick the unzipped `chapterbound` folder (the one containing `manifest.json`).
+5. Pin the 📖 icon to the toolbar. The Settings page opens by itself.
+
+### Firefox
+Requires Firefox 140 or newer.
+1. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → pick `manifest.json`.
+2. The Settings page opens by itself.
+   (Temporary add-ons are removed when Firefox restarts. Your books are kept.)
+
+## Get a free Gemini API key
+1. Go to <https://aistudio.google.com/apikey> and click **Create API key** (a free Google account is enough; no billing needed).
+2. Paste it in the extension's **Settings**, click **Test key & load models**, then **Save settings**.
+
+Model: the default is `gemini-3.5-flash-lite`, which has the largest free quota for bulk translation. `gemini-3.6-flash` and `gemini-3.8-flash` give better translations but have lower free limits. When the main model hits its daily free limit, the extension moves on to the **fallback models** in order. When they're all used up, it waits for the reset (midnight US Pacific time) and continues by itself if the tab is still open.
+
+Google no longer publishes fixed free-tier numbers. They depend on the model and your account. Check yours at <https://aistudio.google.com/rate-limit> and set **Requests per minute** a little below it. The default is 10. If Google still answers "too many requests", the extension waits the time Google asks for and retries.
+
+> Privacy: on the free tier Google may use what you send to improve its products. Only the chapter text and your glossary go to Gemini. Your key is stored only in your browser.
+
+## Make a book
+Open the novel's page, click the toolbar icon, and choose:
+
+| Button | Use it when |
+|---|---|
+| **This is a table of contents** | You're on the page that lists all chapters. The extension finds the chapter links. You can pick a range, reverse the order, or paste links yourself. |
+| **Start from this chapter** | You're on chapter 1 (or any chapter). It follows the "下一章 / Next chapter" links until the end or the limit you set. |
+| **Just this page** | Any article or single page. |
+
+A **New book** page opens with the detected title and author, the chapter list, and a **preview of the first chapter's text**. Pick **Translate to**, then click **Create book & start**.
+
+While it runs:
+- Chapters are downloaded and translated in the background. Keep the tab open (it's fine in the background; Chapterbound stops the browser from unloading it to save memory while a book is running). You can **Pause**, close the tab, and come back later from **My books**. Progress is saved after every request.
+- Chapters split across several pages (`123.html → 123_2.html`, "下一页") are joined together automatically.
+- Long chapters are cut into pieces (≈12,000 characters per request by default). Paragraphs stay in the same order and the pieces are joined back together afterwards.
+- A **name glossary** is built as it goes (林动 = Lin Dong, …) and sent with every request so names stay consistent. You can edit it. Your entries always take priority.
+- Chapters that fail are marked and retried when you press **Resume** or **Retry failed chapters**.
+
+**Download EPUB** works at any time, so you can start reading the first chapters while the rest is still being translated. Options:
+- **Bilingual**: each original paragraph followed by its translation.
+- **Include chapters not translated yet**: keeps them in the original language.
+- **Chapter range**: e.g. 1–200 for a smaller file.
+
+## Qidian (起点中文网) and other paid sites
+- Open the book page (e.g. `https://www.qidian.com/book/1042256511/`) and choose **This is a table of contents**. The full chapter list, both free and VIP volumes, is picked up.
+- Free chapters download normally. If a site blocks direct downloads, the extension switches to **Render in background tab** by itself.
+- **VIP / paid chapters** only show a short preview unless you're logged in and have subscribed. Those chapters are marked **🔒 locked**, aren't translated (so no quota is wasted) and are left out of the EPUB. To get them, log in to the site in this same browser and subscribe, then press **Resume** and they'll be tried again. Some sites scramble paid chapter text with special fonts. If the preview of such a chapter looks like gibberish, that site can't be converted.
+- The paragraph-comment counters Qidian shows after each paragraph (段评 numbers) are removed automatically.
+
+## If the text isn't detected
+- In the preview, open **Advanced** and give a CSS selector for the chapter text (for example `#content`), then click **Preview again**.
+- Some sites build the text with JavaScript or show a "checking your browser" page. Set **Download mode** to **Render in background tab**. It's slower but reads the page like a normal visit.
+- Use **Remove lines matching** with a regex to strip a site's watermark lines.
+- Raise **Delay between page downloads** if a site blocks you for going too fast.
+
+## Speed
+- **Thinking is set to minimal** by default. Translation doesn't need the model to "reason", and skipping that makes each answer come back much sooner.
+- **Bigger requests:** up to about 12,000 characters each. Free quotas count *requests*, not characters, so several short chapters are packed into one request (a typical 3,000-character Qidian chapter means about 3–4 chapters per request). Long chapters are split, and parallel workers can translate different parts of the same chapter at once.
+- **Compact answers:** Gemini replies in numbered lines (`[12] translated text`) instead of JSON. That means fewer output tokens and no quoting or escaping, and a line that goes missing is easy to spot. One or two missing lines are kept in the original language. If more are missing, that piece is retried or split. Every answer is also compared with the original: if Gemini sends sentences back unchanged instead of translating them, the piece is retried or split, and a chapter that still comes back in the original language is marked failed (not translated) so Resume tries it again. Chapters an older version saved in the original language are found and re-translated on the next Resume.
+- **Adaptive parallelism:** up to 4 requests at once by default (8 max). This is halved whenever Google answers "too many requests" and raised again after a run of successes. The requests-per-minute limit is always respected.
+
+Rough numbers: at 10 requests per minute and about 3 chapters per request, that's up to ~1,800 chapters per hour. In practice the daily free request cap is usually the limit, not speed. When the cap is reached, it waits for the reset (or switches to a fallback model) and carries on.
+
+## Security & privacy
+- **Per-site access by default.** At install, the only website access Chapterbound gets is Google's Gemini API. The first time you make a book from a site, it asks once for that site and its subdomains (e.g. `*.qidian.com`). If you'd rather not be asked, click **Allow on all sites** on that screen or in **Settings → Website access**. You can revoke either at any time. It does not use the `tabs` permission, so it can't see your browsing history.
+- **Page content is treated as untrusted.** Pages are parsed with `DOMParser`, so their scripts never run and nothing is loaded. Only plain text is kept. All text, including Gemini's output, is XML-escaped before it goes into the EPUB, and no HTML from the site is copied in. Links other than http(s) (`javascript:`, `data:`) are ignored. Pages over 15 MB or non-HTML responses are refused.
+- **No remote code.** The extension has no third-party libraries, no `eval`, no content scripts and no web-accessible resources. It also uses a strict CSP: `script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`.
+- **Your API key** is stored in `storage.local` on this device (it isn't synced) and is only sent to `generativelanguage.googleapis.com` in the `x-goog-api-key` header, never in a URL or the log.
+- **What leaves your computer:** chapter text and glossary terms go to Google Gemini for translation. Page addresses are never sent. Chapter pages are downloaded with your normal cookies for that site, which is what lets subscribed VIP chapters work. On Gemini's free tier, Google may use submitted text to improve its products.
+- **Prompt injection:** a page could contain text aimed at the AI. Gemini's answer is only ever used as plain text, so the worst case is a wrong translation, not code running.
+
+## Files
+```
+manifest.json            MV3 manifest (Chrome + Firefox)
+src/background.js        opens Settings on first install
+src/popup/               toolbar popup
+src/manager/             main app page (new book, progress, settings)
+src/lib/extract.js       text / title / next-link / chapter-list detection
+src/lib/fetchpage.js     downloading (GBK/Big5 aware) and background-tab rendering
+src/lib/gemini.js        Gemini client: rate limiter, retries, model fallback, chunking, glossary
+src/lib/job.js           resumable crawl + translate pipeline, EPUB export
+src/lib/epub.js, zip.js  EPUB 3 writer (no external libraries)
+src/lib/db.js            IndexedDB storage
+src/lib/perms.js         per-site permission requests
+```
+
+No build step and no third-party code. Everything is plain JavaScript.

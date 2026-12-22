@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chapterbound</title>
+<link rel="stylesheet" href="manager.css">
+</head>
+<body>
+<header>
+  <strong><span aria-hidden="true">📖 </span>Chapterbound</strong>
+  <nav aria-label="Main"><a href="#" id="nav-books">My books</a> <a href="#settings" id="nav-settings">Settings</a></nav>
+</header>
+<main id="app"></main>
+
+<template id="tpl-settings">
+  <section>
+    <h2>Settings</h2>
+    <div class="card">
+      <h3>Gemini API key</h3>
+      <p class="hint">Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. The key is stored only in this browser and sent only to Google's Gemini API.</p>
+      <div class="row">
+        <input type="password" id="s-apiKey" placeholder="Paste your API key" autocomplete="off" class="grow">
+        <button id="s-show" type="button">Show</button>
+        <button id="s-test" type="button">Test key &amp; load models</button>
+      </div>
+      <p id="s-test-result" class="hint" role="status"></p>
+      <p class="hint warn">Note: on Gemini's free tier, Google may use the text you send to improve its products. Don't translate anything private.</p>
+    </div>
+    <div class="card">
+      <h3>Translation</h3>
+      <label>Default target language
+        <select id="s-targetLang"></select>
+      </label>
+      <label id="s-customLang-wrap">Custom language name <input id="s-customLang" placeholder="e.g. Swahili"></label>
+      <label>Model
+        <input id="s-model" list="model-list">
+        <datalist id="model-list"></datalist>
+      </label>
+      <label>Fallback models (used when the daily quota of the main model runs out; comma separated)
+        <input id="s-fallbackModels">
+      </label>
+      <div class="grid">
+        <label>Requests per minute <input type="number" id="s-rpm" min="1" max="1000"></label>
+        <label>Max parallel requests <input type="number" id="s-concurrency" min="1" max="8"></label>
+        <label>Characters per request <input type="number" id="s-chunkChars" min="1000" max="30000" step="1000"></label>
+        <label>Thinking level
+          <select id="s-thinking">
+            <option value="">Model default</option>
+            <option value="minimal">Minimal (fastest, recommended)</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High (slowest)</option>
+          </select>
+        </label>
+      </div>
+      <p class="hint">Free-tier limits vary per model and per account. Check yours at <a href="https://aistudio.google.com/rate-limit" target="_blank" rel="noopener">aistudio.google.com/rate-limit</a> and set “Requests per minute” a bit below it. Free quotas count requests, not characters, so bigger requests (12,000 characters ≈ 2–4 chapters) stretch the daily quota further. Parallel requests adapt automatically: halved when Google says “too many requests”, then raised again.</p>
+      <label class="check"><input type="checkbox" id="s-autoGlossary"> Build a name glossary automatically (keeps character names consistent across chapters)</label>
+      <label>Extra instructions for the translator (optional)
+        <textarea id="s-extraInstructions" rows="3" placeholder="e.g. Keep Chinese honorifics like shixiong and senior brother as pinyin. Use British spelling."></textarea>
+      </label>
+    </div>
+    <div class="card">
+      <h3>Website access</h3>
+      <p id="s-access-status" class="hint"></p>
+      <button id="s-access-btn" type="button"></button>
+    </div>
+    <div class="card">
+      <h3>Downloading</h3>
+      <div class="grid">
+        <label>Delay between page downloads (ms) <input type="number" id="s-fetchDelayMs" min="0" max="60000" step="100"></label>
+        <label>Default download mode
+          <select id="s-fetchMode">
+            <option value="fetch">Fast (direct download)</option>
+            <option value="tab">Render in background tab (for JavaScript sites)</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <button id="s-save" class="primary">Save settings</button> <span id="s-saved" class="hint"></span>
+  </section>
+</template>
+
+<template id="tpl-books">
+  <section>
+    <h2>My books</h2>
+    <p class="hint">To start a new book, open the novel's page and click the Chapterbound toolbar button.</p>
+    <div id="book-list"></div>
+  </section>
+</template>
+
+<template id="tpl-new">
+  <section>
+    <h2>New book</h2>
+    <div id="new-loading" class="card">Reading the page…</div>
+    <div id="new-form" hidden>
+      <div class="card">
+        <div class="grid">
+          <label>Title <input id="n-title"></label>
+          <label>Author <input id="n-author"></label>
+        </div>
+        <label>Description <textarea id="n-description" rows="2"></textarea></label>
+        <div class="grid">
+          <label>Translate to <select id="n-targetLang"></select></label>
+          <label id="n-customLang-wrap">Custom language <input id="n-customLang"></label>
+          <label>Download mode
+            <select id="n-fetchMode">
+              <option value="fetch">Fast (direct download)</option>
+              <option value="tab">Render in background tab</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="card" id="n-toc-card" hidden>
+        <h3>Chapters <span id="n-count" class="hint"></span></h3>
+        <div class="row">
+          <label class="inline">From # <input type="number" id="n-from" min="1" class="num"></label>
+          <label class="inline">to # <input type="number" id="n-to" min="1" class="num"></label>
+          <button id="n-reverse" type="button">Reverse order</button>
+          <button id="n-sort" type="button">Sort by number in link</button>
+        </div>
+        <div id="n-chapters" class="chapters" tabindex="0" aria-label="Detected chapters"></div>
+        <details>
+          <summary>Chapter list wrong? Paste chapter links instead</summary>
+          <textarea id="n-paste" rows="6" placeholder="One URL per line"></textarea>
+          <button id="n-use-paste" type="button">Use these links</button>
+        </details>
+      </div>
+      <div class="card" id="n-follow-card" hidden>
+        <h3>Follow “Next chapter” links</h3>
+        <label class="inline">Stop after <input type="number" id="n-max" min="1" value="3000" class="num"> chapters</label>
+        <p class="hint">Starts from this page and keeps clicking “next chapter” until there is none, or the limit is reached.</p>
+      </div>
+      <div class="card">
+        <h3>Preview of the first chapter</h3>
+        <div id="n-preview" class="preview" tabindex="0" aria-live="polite"></div>
+        <details>
+          <summary>Advanced: text not detected correctly?</summary>
+          <p class="hint">CSS selectors for the site's elements (leave blank for automatic detection). Then press “Preview again”.</p>
+          <div class="grid">
+            <label>Chapter text selector <input id="n-contentSelector" placeholder="#content"></label>
+            <label>Chapter title selector <input id="n-titleSelector" placeholder="h1"></label>
+            <label>“Next” link selector <input id="n-nextSelector" placeholder="a#next_url"></label>
+            <label>Remove lines matching (regex) <input id="n-junkRegex" placeholder="ads|advert"></label>
+          </div>
+          <button id="n-repreview" type="button">Preview again</button>
+        </details>
+      </div>
+      <button id="n-create" class="primary">Create book &amp; start</button>
+    </div>
+  </section>
+</template>
+
+<template id="tpl-job">
+  <section>
+    <div class="row space">
+      <h2 id="j-title"></h2>
+      <button id="j-delete" class="danger">Delete</button>
+    </div>
+    <div class="card">
+      <div id="j-status" class="status" role="status" aria-live="polite"></div>
+      <div class="bar" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" id="j-pb-dl"><div id="j-bar-dl"></div></div>
+      <div class="hint" id="j-dl-text"></div>
+      <div class="bar tr" role="progressbar" aria-label="Translation progress" aria-valuemin="0" aria-valuemax="100" id="j-pb-tr"><div id="j-bar-tr"></div></div>
+      <div class="hint" id="j-tr-text"></div>
+      <div class="row">
+        <button id="j-start" class="primary">Start</button>
+        <button id="j-pause">Pause</button>
+      </div>
+      <p class="hint">Keep this tab open while it works. You can close it any time; progress is saved and you can resume later.</p>
+    </div>
+    <div class="card">
+      <h3>Make EPUB</h3>
+      <div class="row">
+        <label class="check"><input type="checkbox" id="j-bilingual"> Bilingual (original + translation)</label>
+        <label class="check"><input type="checkbox" id="j-untranslated" checked> Include chapters not translated yet</label>
+      </div>
+      <div class="row">
+        <label class="inline">Chapters <input type="number" id="j-from" class="num" min="1"> to <input type="number" id="j-to" class="num" min="1"></label>
+        <button id="j-build" class="primary">Download EPUB</button>
+      </div>
+      <p class="hint" id="j-build-result" role="status"></p>
+    </div>
+    <div class="card">
+      <h3>Settings for this book</h3>
+      <div class="grid">
+        <label>Translate to <select id="j-targetLang"></select></label>
+        <label id="j-customLang-wrap">Custom language <input id="j-customLang"></label>
+      </div>
+      <div class="row">
+        <button id="j-retry">Retry failed chapters</button>
+        <button id="j-retranslate">Re-translate all</button>
+        <button id="j-redownload">Re-download all</button>
+      </div>
+    </div>
+    <div class="card">
+      <details>
+        <summary>Name glossary (<span id="j-gcount">0</span> terms)</summary>
+        <p class="hint">One term per line: <code>original = translation</code>. Gemini uses these for every chapter so names stay consistent. Fix a name here and use “Re-translate all” (or just keep going) to apply it.</p>
+        <textarea id="j-glossary" rows="12"></textarea>
+        <button id="j-gsave" type="button">Save glossary</button> <span id="j-gsaved" class="hint"></span>
+      </details>
+    </div>
+    <div class="card">
+      <details>
+        <summary>Chapters</summary>
+        <div id="j-chapters" class="chapters" tabindex="0" aria-label="Chapter status"></div>
+      </details>
+    </div>
+    <div class="card">
+      <details open>
+        <summary>Log</summary>
+        <div id="j-log" class="log" role="log" aria-label="Activity log" tabindex="0"></div>
+      </details>
+    </div>
+  </section>
+</template>
+
+<script type="module" src="manager.js"></script>
+</body>
+</html>

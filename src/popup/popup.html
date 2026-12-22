@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chapterbound</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <h1>Chapterbound</h1>
+  <p class="url" id="url"></p>
+  <button id="toc" class="primary"><span aria-hidden="true">📚 </span>This is a table of contents<br><small>Grab all chapter links on this page</small></button>
+  <button id="follow"><span aria-hidden="true">➡️ </span>Start from this chapter<br><small>Follow “Next chapter” links</small></button>
+  <button id="single"><span aria-hidden="true">📄 </span>Just this page<br><small>One-chapter EPUB</small></button>
+  <div class="row">
+    <a href="#" id="jobs">My books</a>
+    <a href="#" id="settings">Settings</a>
+  </div>
+  <p class="warn" id="warn" role="status" hidden></p>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

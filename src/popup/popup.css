@@ -1,0 +1,10 @@
+body { width: 300px; font: 13px system-ui, sans-serif; margin: 12px; color: #222; }
+h1 { font-size: 16px; margin: 0 0 6px; }
+.url { color: #777; font-size: 11px; word-break: break-all; margin: 0 0 10px; max-height: 3em; overflow: hidden; }
+button { display: block; width: 100%; text-align: left; padding: 8px 10px; margin: 0 0 8px; border: 1px solid #ccd; border-radius: 6px; background: #f7f7fb; cursor: pointer; font-size: 13px; }
+button:hover { background: #eef; }
+button.primary { border-color: #6a7fdb; }
+small { color: #666; }
+.row { display: flex; justify-content: space-between; margin-top: 4px; }
+a { color: #3854c8; }
+.warn { color: #b05000; font-size: 12px; }
