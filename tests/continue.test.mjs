@@ -49,8 +49,8 @@ test('added chapters keep the title and glossary, and only they are downloaded a
   globalThis.fetch = async (url, init) => {
     if (String(url).includes('googleapis')) {
       prompts.push(init.body);
-      const text = JSON.parse(init.body).contents[0].parts[0].text.split('\n').slice(1)
-        .filter((l) => /^\[(T|\d+)\] /.test(l)).map((l) => l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:new')).join('\n');
+      const src = JSON.parse(init.body).contents[0].parts[0].text.split('<source_text>')[1];
+      const text = [...src.matchAll(/^<(?:p|title) n="(\d+)">/gm)].map((m) => `[${m[1]}] EN:new`).join('\n');
       return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }));
     }
     pages.push(String(url));

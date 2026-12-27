@@ -13,7 +13,7 @@ export class GeminiError extends Error {
   constructor(message, { status, kind, retryAfterMs } = {}) {
     super(message);
     this.status = status;
-    this.kind = kind; // 'auth' | 'daily-quota' | 'rate' | 'server' | 'blocked' | 'bad-request' | 'parse' | 'echo' | 'truncated'
+    this.kind = kind; // 'auth' | 'daily-quota' | 'rate' | 'server' | 'blocked' | 'bad-request'
     this.retryAfterMs = retryAfterMs;
   }
 }
@@ -93,61 +93,147 @@ const SAFETY_OFF = ['HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH',
   'HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_DANGEROUS_CONTENT']
   .map((category) => ({ category, threshold: 'BLOCK_NONE' }));
 
-// Plain numbered lines instead of JSON: fewer output tokens (no quoting or
-// escaping), faster responses, and easy to realign if the model slips.
-function systemPrompt(targetLang, extra, autoGlossary) {
-  return [
-    `You are a professional literary translator. Translate the user's text into ${targetLang}.`,
-    'Input format: an optional GLOSSARY section ("original = translation" per line), then a TEXT section where every paragraph is on its own line, prefixed with its number like "[12] ". A line prefixed "[T] " is the chapter title.',
-    'Output format: ONLY the translated lines, one per input line, each starting with the SAME prefix ("[T] ", "[1] ", "[2] ", …), in the same order. Never merge, split, skip, reorder or summarize lines. No code fences, no commentary.',
-    autoGlossary
-      ? 'After the last translated line, write a line "NEW TERMS:" followed by up to 15 lines "original = translation" for important proper nouns (characters, places, sects, techniques, items) in this text that are not in the glossary. Write "NEW TERMS:" with nothing after it if there are none.'
-      : '',
-    'Rules: always use the glossary translations so names stay consistent; translate faithfully and naturally, keeping the tone, dialogue style and genre terms (e.g. cultivation terms) readable for web-novel readers; do not add notes; if a line is already in the target language or is only symbols, copy it unchanged.',
-    extra ? `Additional instructions from the user: ${extra}` : '',
-  ].filter(Boolean).join('\n');
+// Languages we can name from the writing system alone. Naming the source
+// language makes the task unambiguous; anything else is left unnamed.
+export function detectSourceLang(texts) {
+  const t = texts.join('\n').slice(0, 20000);
+  const count = (re) => (t.match(re) || []).length;
+  const kana = count(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu);
+  const hangul = count(/\p{Script=Hangul}/gu);
+  const han = count(/\p{Script=Han}/gu);
+  const letters = count(/\p{L}/gu);
+  if (!letters) return '';
+  if (hangul > letters * 0.3) return 'Korean';
+  if (kana > letters * 0.1) return 'Japanese';
+  if (han > letters * 0.3) return 'Chinese';
+  return '';
 }
 
-export function buildUserText({ title, paragraphs, glossary }) {
-  const lines = [];
-  if (glossary?.length) {
-    lines.push('GLOSSARY:', ...glossary.map((g) => `${g.source} = ${g.target}`), '');
-  }
-  lines.push('TEXT:');
-  if (title) lines.push(`[T] ${title}`);
-  paragraphs.forEach((p, i) => lines.push(`[${i + 1}] ${p.replace(/\s*\n\s*/g, ' ')}`));
-  return lines.join('\n');
+// One short worked example. It is only used for the language pair it shows:
+// an example in another language can confuse the model.
+const EXAMPLE_ZH_EN = `<example>
+Input:
+<title n="1">第12章 识货的贼</title>
+<p n="2">“你是谁？”林浩皱眉问道。</p>
+<p n="3">……</p>
+<p n="4">那是他母亲的遗物。</p>
+Output:
+[1] Chapter 12: A Thief with a Good Eye
+[2] "Who are you?" Lin Hao asked with a frown.
+[3] ...
+[4] It was a keepsake his mother had left him.
+</example>`;
+
+// The input is tagged (<p n="12">) while the answer is numbered lines
+// ("[12] …"). The two formats differ on purpose, so that repeating the input
+// is never a valid-looking answer. Plain lines instead of JSON: fewer output
+// tokens, no escaping, and an incomplete answer is still usable line by line.
+export function systemPrompt({ sourceLang, targetLang, extra, autoGlossary }) {
+  const from = sourceLang ? `from ${sourceLang} ` : '';
+  return [
+    `You are an expert literary translator translating web novels ${from}into ${targetLang}.`,
+    `<style_guide>
+- Prioritize natural, native-sounding ${targetLang} over literal word-for-word translation.
+- Preserve the original pacing, emotional weight, humor and character voices.
+- Keep genre terms (for example cultivation ranks or game terms) consistent and readable for web-novel readers.
+</style_guide>`,
+    `<rules>
+1. Translate every numbered line of <source_text> completely. Never summarize, censor, merge, split or skip lines.
+2. Write every line in ${targetLang}. Translate or romanize names and terms instead of leaving them in the original writing system, and do not add the original in brackets.
+3. Use the <glossary> translations exactly.
+4. <about_book> and <previous_context> are background for names, pronouns and tone. Do not translate them.
+5. Keep chapter numbers in titles as they are.
+</rules>`,
+    `<output_format>
+Output only the translation: one line of output per input line, in the same order, each starting with its number in square brackets, like "[1] ". No introductions, notes, tags or code fences.${autoGlossary ? `
+After the last line, write a line containing only "---", then up to 15 lines "original = translation" for recurring proper nouns (characters, places, organizations, techniques, items) that are in this text but not in the glossary. Write nothing after "---" if there are none.` : ''}
+</output_format>`,
+    sourceLang === 'Chinese' && /^English/i.test(targetLang) ? EXAMPLE_ZH_EN : '',
+    extra ? `<user_instructions>\n${extra}\n</user_instructions>` : '',
+  ].filter(Boolean).join('\n\n');
+}
+
+// Background first, then the text, and the actual request last: Google's
+// guidance for long inputs is to put the instruction after the data.
+export function buildUserText({ lines, glossary, about, context, sourceLang, targetLang, strict }) {
+  const out = [];
+  if (glossary?.length) out.push('<glossary>', ...glossary.map((g) => `${g.source} = ${g.target}`), '</glossary>', '');
+  if (about) out.push('<about_book>', about, '</about_book>', '');
+  if (context?.length) out.push('<previous_context>', ...context, '</previous_context>', '');
+  out.push('<source_text>');
+  lines.forEach((l, i) => {
+    const tag = l.title ? 'title' : 'p';
+    out.push(`<${tag} n="${i + 1}">${l.text.replace(/\s*\n\s*/g, ' ')}</${tag}>`);
+  });
+  out.push('</source_text>', '');
+  const n = lines.length;
+  if (strict) out.push(`An earlier attempt skipped these lines or left them in ${sourceLang || 'the original language'}.`);
+  out.push(`Translate the ${n === 1 ? 'line' : `${n} lines`} in <source_text> above into ${targetLang}. Answer with ${n === 1 ? 'line [1]' : `all lines from [1] to [${n}]`}, written in ${targetLang}.`);
+  return out.join('\n');
 }
 
 export function parseNumbered(text, n) {
   const out = new Array(n).fill(null);
-  let title = '';
   const terms = [];
   let cur = null, inTerms = false;
   for (const raw of String(text).replace(/```\w*/g, '').split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    if (/^(#+\s*)?\**NEW[ _]TERMS\**:?\**$/i.test(line)) { inTerms = true; cur = null; continue; }
-    if (inTerms) {
-      const m = line.match(/^[-*•]?\s*(.+?)\s*[=＝]\s*(.+)$/);
-      if (m) terms.push({ source: m[1].trim(), target: m[2].trim() });
-      continue;
-    }
-    const m = line.match(/^\[(T|\d+)\]\s?(.*)$/i);
+    // "[12] text"; also accept the input's own tags in case the model mirrors them.
+    const m = line.match(/^\[(T|\d+)\]\s*(.*)$/i) || line.match(/^<(?:p|title) n="(\d+)">(.*?)(?:<\/(?:p|title)>)?$/);
     if (m) {
-      if (m[1].toUpperCase() === 'T') { title = m[2].trim(); cur = 'T'; }
-      else {
-        const i = Number(m[1]) - 1;
-        if (i >= 0 && i < n && out[i] == null) { out[i] = m[2].trim(); cur = i; } else cur = null;
-      }
+      inTerms = false;
+      const i = m[1].toUpperCase() === 'T' ? 0 : Number(m[1]) - 1;
+      const value = m[2].replace(/<\/(?:p|title)>$/, '').trim();
+      if (i >= 0 && i < n && out[i] == null && value) { out[i] = value; cur = i; } else cur = null;
       continue;
     }
-    // A wrapped continuation line.
-    if (cur === 'T') title += ' ' + line;
-    else if (cur != null) out[cur] += ' ' + line;
+    if (/^-{3,}$/.test(line) || /^(#+\s*)?\**NEW[ _]TERMS\**:?\**$/i.test(line)) { inTerms = true; cur = null; continue; }
+    if (inTerms) {
+      const t = line.match(/^[-*•]?\s*(.+?)\s*[=＝]\s*(.+)$/);
+      if (t) terms.push({ source: t[1].trim(), target: t[2].trim() });
+      continue;
+    }
+    if (cur != null) out[cur] += ' ' + line; // a wrapped continuation line
   }
-  return { title, paragraphs: out, terms };
+  return { lines: out, terms };
 }
+
+// If the model merges two lines and keeps counting, every later line lands on
+// the wrong paragraph although the numbers look fine. Long paragraphs have
+// long translations, so in a correct answer the lengths rise and fall
+// together; in a shifted one they do not.
+export function looksShifted(src, out) {
+  const pairs = src.flatMap((s, i) => (out[i] == null ? [] : [[s.length, out[i].length]])).slice(-40);
+  if (pairs.length < 15) return false;
+  const stat = (k) => {
+    const mean = pairs.reduce((x, p) => x + p[k], 0) / pairs.length;
+    return { mean, sd: Math.sqrt(pairs.reduce((x, p) => x + (p[k] - mean) ** 2, 0) / pairs.length) };
+  };
+  const a = stat(0), b = stat(1);
+  if (a.sd < a.mean * 0.3 || b.sd < b.mean * 0.3) return false; // too uniform to tell
+  const cov = pairs.reduce((x, p) => x + (p[0] - a.mean) * (p[1] - b.mean), 0) / pairs.length;
+  return cov / (a.sd * b.sd) < 0.3;
+}
+
+// ---------- chapter titles ----------
+const CN_NUM = '[\\d零〇一二三四五六七八九十百千两]+';
+const TITLE_RE = new RegExp(`^\\s*(?:\\d+\\s*[.、．]\\s*)?第\\s*(${CN_NUM})\\s*([章回节话])\\s*[:：]?\\s*(?:第?\\s*${CN_NUM}\\s*[章回节话]\\s*[:：、]?\\s*)?(.*)$`);
+// "483.第479章 四百八十一章：机器人的另类用法" has three numbers. Keep the
+// site's own chapter number and drop the list index and the author's count.
+export function cleanTitle(title) {
+  const m = TITLE_RE.exec(title || '');
+  return m ? `第${m[1]}${m[2]} ${m[3]}`.trim() : (title || '');
+}
+// Make sure the translated title carries the source title's chapter number.
+export function fixTitleNumber(src, out) {
+  const n = /^第(\d+)[章回节话]/.exec(cleanTitle(src))?.[1];
+  if (!n || !out || new RegExp(`(?<!\\d)${n}(?!\\d)`).test(out)) return out;
+  return out.replace(/\d+/, n);
+}
+// Titles saved by older versions: "483.Chapter 479: Chapter 481: …".
+export const isMessyTitle = (src, out) => cleanTitle(src) !== src
+  && (/^\s*\d+\s*[.、．]/.test(out || '') || (String(out).match(/chapter/gi) || []).length > 1);
 
 // ---------- "is this line actually translated?" ----------
 const normLine = (t) => String(t ?? '').replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
@@ -201,6 +287,13 @@ export function lineUntranslated(s, o, scripts) {
   return out.foreign >= 4 && out.foreign >= out.letters * 0.3;
 }
 
+// A few source-language characters left inside a translated line, such as
+// "his mother's 遗物". (A name in brackets, "Zhang San (张三)", is fine.)
+export function hasResidue(s, o, scripts) {
+  if (!o || !scripts || scripts.includes('Han') || !isCJK(s)) return false;
+  return isCJK(String(o).replace(/[(（\[【][^)）\]】]*[)）\]】]/g, ''));
+}
+
 export function countEchoed(src, out, scripts = null) {
   let considered = 0, echoed = 0;
   src.forEach((s, i) => {
@@ -212,12 +305,12 @@ export function countEchoed(src, out, scripts = null) {
   return { considered, echoed };
 }
 
-// Split paragraphs into chunks of at most `maxChars` characters.
-export function chunkParagraphs(paragraphs, maxChars) {
+// Split paragraphs into chunks of at most `maxChars` characters and `maxLines` lines.
+export function chunkParagraphs(paragraphs, maxChars, maxLines = Infinity) {
   const chunks = [];
   let cur = [], len = 0;
   for (const p of paragraphs) {
-    if (cur.length && len + p.length > maxChars) { chunks.push(cur); cur = []; len = 0; }
+    if (cur.length && (len + p.length > maxChars || cur.length >= maxLines)) { chunks.push(cur); cur = []; len = 0; }
     cur.push(p); len += p.length;
   }
   if (cur.length) chunks.push(cur);
@@ -253,9 +346,12 @@ export class GeminiTranslator {
 
   get model() { return this.models[this.modelIndex]; }
 
-  // Called when a model's daily quota is exhausted. Returns false if no model is left.
-  switchModel() {
-    this.dailyExhausted.add(this.model);
+  // Called when `model`'s daily quota is exhausted. Returns false if no model
+  // is left. Parallel requests can all report the same model, so only the
+  // model that actually failed is ruled out.
+  switchModel(model = this.model) {
+    this.dailyExhausted.add(model);
+    if (model !== this.model) return true; // another request already switched
     const next = this.models.findIndex((m) => !this.dailyExhausted.has(m));
     if (next < 0) return false;
     this.modelIndex = next;
@@ -263,17 +359,24 @@ export class GeminiTranslator {
     return true;
   }
 
+  // Another usable model, for a single request the main model can't handle.
+  altModel() { return this.models.find((m) => m !== this.model && !this.dailyExhausted.has(m)); }
+
   resetDailyQuota() { this.dailyExhausted.clear(); this.modelIndex = 0; }
 
-  async callOnce(input, signal) {
-    const model = this.model;
+  // One HTTP request. `input.lines` is [{ text, title }]; resolves to
+  // { lines, terms } where lines Gemini did not answer are null.
+  async callOnce(input, signal, model = this.model) {
     const generationConfig = {};
-    if (this.thinking && !this.noThinkingConfig.has(model)) {
-      generationConfig.thinkingConfig = { thinkingLevel: this.thinking };
+    const thinking = input.strict && ['', 'minimal'].includes(this.thinking || '') ? 'low' : this.thinking;
+    if (thinking && !this.noThinkingConfig.has(model)) {
+      generationConfig.thinkingConfig = { thinkingLevel: thinking };
     }
     const body = {
-      systemInstruction: { parts: [{ text: systemPrompt(this.targetLang, this.extraInstructions, this.autoGlossary) }] },
-      contents: [{ role: 'user', parts: [{ text: buildUserText(input) }] }],
+      systemInstruction: { parts: [{ text: systemPrompt({
+        sourceLang: input.sourceLang, targetLang: this.targetLang, extra: this.extraInstructions, autoGlossary: this.autoGlossary,
+      }) }] },
+      contents: [{ role: 'user', parts: [{ text: buildUserText({ ...input, targetLang: this.targetLang }) }] }],
       generationConfig,
       safetySettings: SAFETY_OFF,
     };
@@ -289,7 +392,7 @@ export class GeminiTranslator {
       // Some models do not accept a thinking level (or this one): retry without it.
       if (err.kind === 'bad-request' && /thinking/i.test(err.message) && generationConfig.thinkingConfig) {
         this.noThinkingConfig.add(model);
-        return this.callOnce(input, signal);
+        return this.callOnce(input, signal, model);
       }
       throw err;
     }
@@ -299,55 +402,35 @@ export class GeminiTranslator {
     const cand = json.candidates?.[0];
     if (!cand) throw new GeminiError('Empty response from Gemini', { kind: 'server' });
     const text = (cand.content?.parts || []).filter((p) => !p.thought && p.text).map((p) => p.text).join('');
-    if (cand.finishReason === 'MAX_TOKENS') throw new GeminiError('Response truncated (MAX_TOKENS)', { kind: 'truncated' });
+    const cutOff = cand.finishReason && cand.finishReason !== 'STOP';
     if (['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION'].includes(cand.finishReason) && !text) {
       throw new GeminiError(`Blocked by Gemini (${cand.finishReason})`, { kind: 'blocked' });
     }
-    const n = input.paragraphs.length;
-    const parsed = parseNumbered(text, n);
-    // Batches of short chapters have no [T] line: the first chapter's title is
-    // line [1]. Gemini sometimes answers that line as "[T] …" because it looks
-    // like a title; it belongs in line 1, not dropped as a missing line.
-    if (!input.title && parsed.title && parsed.paragraphs[0] == null) {
-      parsed.paragraphs[0] = parsed.title;
-      parsed.title = '';
+    const parsed = parseNumbered(text, input.lines.length);
+    if (cutOff) {
+      // The last line of an answer that was cut off is probably incomplete.
+      const last = parsed.lines.findLastIndex((l) => l != null);
+      if (last >= 0) parsed.lines[last] = null;
     }
-    const missing = parsed.paragraphs.filter((p) => p == null).length;
-    // Tolerate a stray missing line or two (kept in the original language);
-    // more than that means the answer is unusable, so retry / split.
-    if (missing > Math.max(1, Math.floor(n * 0.05))) {
-      throw new GeminiError(`Gemini returned ${n - missing} of ${n} lines`, { kind: 'parse' });
+    if (looksShifted(input.lines.map((l) => l.text), parsed.lines)) {
+      this.log('Gemini merged some lines, so its answer no longer lines up; asking again', 'warn');
+      parsed.lines.fill(null);
     }
-    // The format check alone accepts an answer that just repeats the input.
-    // If a good share of the real sentences came back unchanged, treat the
-    // answer as untranslated so it is retried (and split) instead of saved.
-    const { considered, echoed } = countEchoed(input.paragraphs, parsed.paragraphs, this.scripts);
-    const result = {
-      title: parsed.title,
-      paragraphs: parsed.paragraphs.map((p, i) => p ?? input.paragraphs[i]),
-      new_terms: parsed.terms,
-      usage: json.usageMetadata,
-    };
-    if (echoed && echoed >= Math.max(1, Math.ceil(considered * 0.3))) {
-      const first = input.paragraphs.find((p, i) => lineUntranslated(p, parsed.paragraphs[i], this.scripts));
-      const sample = first ? ` (e.g. "${first.slice(0, 40)}${first.length > 40 ? '…' : ''}")` : '';
-      const err = new GeminiError(`Gemini returned ${echoed} of ${considered} lines untranslated${sample}`, { kind: 'echo' });
-      err.partial = result; // the best answer so far, used if retries don't help
-      throw err;
-    }
-    if (missing) this.log(`${missing} line(s) missing from Gemini's answer; kept them untranslated`, 'warn');
-    return result;
+    return parsed;
   }
 
-  // Call with rate limiting and retries. Throws GeminiError of kind
-  // 'auth' | 'daily-quota' (no fallback left) | 'blocked' | 'truncated' | 'parse' | 'bad-request' | 'model'.
-  async call(input, signal, onStatus) {
+  // Call with rate limiting and retries for temporary errors. Throws
+  // GeminiError of kind 'auth' | 'account' | 'daily-quota' | 'model' (no
+  // fallback left) | 'blocked' | 'bad-request' | 'server'.
+  async call(input, signal, onStatus, override) {
     let attempt = 0;
     for (;;) {
       await this.limiter.acquire(signal, (ms) => onStatus?.(`Waiting ${Math.ceil(ms / 1000)}s for rate limit…`));
+      if (override && this.dailyExhausted.has(override)) override = undefined;
+      const model = override || this.model;
       try {
-        onStatus?.(`Translating with ${this.model}…`);
-        const out = await this.callOnce(input, signal);
+        onStatus?.(`Translating with ${model}…`);
+        const out = await this.callOnce(input, signal, model);
         this.onSuccess?.();
         return out;
       } catch (e) {
@@ -358,9 +441,9 @@ export class GeminiTranslator {
         }
         attempt++;
         if (e.kind === 'daily-quota' || e.kind === 'model') {
-          this.log(e.kind === 'model' ? `Model ${this.model} not found: ${e.message}` : `Daily quota exhausted for ${this.model}.`, 'warn');
-          if (this.switchModel()) { attempt = 0; continue; }
-          throw new GeminiError(e.message, { kind: e.kind === 'model' ? 'model' : 'daily-quota' });
+          this.log(e.kind === 'model' ? `Model ${model} not found: ${e.message}` : `Daily quota exhausted for ${model}.`, 'warn');
+          if (this.switchModel(model)) { attempt = 0; override = undefined; continue; }
+          throw e;
         }
         if (e.kind === 'rate') {
           const wait = e.retryAfterMs ?? Math.min(60000, 5000 * 2 ** Math.min(attempt, 4));
@@ -370,10 +453,16 @@ export class GeminiTranslator {
           if (attempt > 30) throw e;
           continue;
         }
-        // An untranslated answer gets one retry: if Gemini repeats the text
-        // twice it usually keeps doing so, and more retries only burn quota.
-        if (e.kind === 'server' || (e.kind === 'parse' && attempt < 3) || (e.kind === 'echo' && attempt < 2)) {
+        if (e.kind === 'server') {
           if (attempt > 8) throw e;
+          // "High demand" is per model: after two tries, let another model
+          // take this one request instead of waiting longer and longer.
+          const alt = e.status === 503 && attempt >= 2 && !override && this.altModel();
+          if (alt) {
+            this.log(`${model} is overloaded; using ${alt} for this request`, 'warn');
+            override = alt;
+            continue;
+          }
           const wait = e.retryAfterMs ?? Math.min(300000, 2000 * 2 ** attempt) + Math.random() * 1000;
           this.log(`Gemini error (${e.message}); retry ${attempt} in ${Math.ceil(wait / 1000)}s`, 'warn');
           await sleep(wait, signal);
@@ -384,44 +473,89 @@ export class GeminiTranslator {
     }
   }
 
-  // Translate one chunk of paragraphs. If Gemini blocks or truncates the chunk,
-  // split it in half and retry; a single blocked paragraph is kept untranslated.
-  async translateChunk({ title, paragraphs, glossary }, signal, onStatus, depth = 0) {
-    const input = { title, paragraphs, glossary: relevantGlossary(glossary, [title || '', ...paragraphs]) };
+  // Like call(), but a request Gemini blocks is halved to isolate the
+  // paragraph it objects to. `budget` caps the extra requests per chunk.
+  async ask(lines, opts, signal, onStatus, budget) {
     try {
-      const out = await this.call(input, signal, onStatus);
-      let tp = out.paragraphs.map((p) => String(p ?? ''));
-      // Lines left in the original language (a stray missing line or two).
-      const kept = new Set(out.paragraphs.flatMap((p, i) => (lineUntranslated(paragraphs[i], p, this.scripts) ? [i] : [])));
-      return { title: out.title || '', paragraphs: tp, newTerms: Array.isArray(out.new_terms) ? out.new_terms : [], aligned: tp.length === paragraphs.length, kept };
+      return await this.call({ ...opts, lines }, signal, onStatus, opts.model);
     } catch (e) {
-      if (!(e instanceof GeminiError) || !['blocked', 'truncated', 'parse', 'echo'].includes(e.kind)) throw e;
-      // Untranslated text: split once (it may be one bad chapter in a batch),
-      // but don't keep halving down to single paragraphs. That cost dozens of
-      // requests per chunk for text Gemini will not translate. Keep the best
-      // answer instead; the untranslated lines are flagged, retried by the
-      // final check, and listed before the EPUB is built.
-      if (e.kind === 'echo' && e.partial && (depth >= 1 || paragraphs.length <= 1)) {
-        const out = e.partial;
-        const tp = out.paragraphs.map((p) => String(p ?? ''));
-        const kept = new Set(out.paragraphs.flatMap((p, i) => (lineUntranslated(paragraphs[i], p, this.scripts) ? [i] : [])));
-        this.log(`Gemini would not translate ${kept.size} of ${paragraphs.length} paragraph(s); keeping them in the original language for now`, 'warn');
-        return { title: out.title || '', paragraphs: tp, newTerms: Array.isArray(out.new_terms) ? out.new_terms : [], aligned: tp.length === paragraphs.length, kept };
+      if (!(e instanceof GeminiError) || e.kind !== 'blocked') throw e;
+      if (lines.length <= 1 || budget.left < 2) {
+        this.log(`${e.message}: ${lines.length} paragraph(s) kept in the original language`, 'warn');
+        return { lines: lines.map(() => null), terms: [], blocked: true };
       }
-      if (paragraphs.length <= 1) {
-        this.log(`Could not translate a paragraph (${e.message}); keeping original`, 'warn');
-        return { title: '', paragraphs: paragraphs.slice(), newTerms: [], aligned: true, kept: new Set(paragraphs.length ? [0] : []) };
-      }
-      this.log(`${e.message}; splitting chunk of ${paragraphs.length} paragraphs`, 'warn');
-      const mid = Math.ceil(paragraphs.length / 2);
-      const a = await this.translateChunk({ title, paragraphs: paragraphs.slice(0, mid), glossary }, signal, onStatus, depth + 1);
-      const b = await this.translateChunk({ paragraphs: paragraphs.slice(mid), glossary }, signal, onStatus, depth + 1);
-      return {
-        title: a.title, paragraphs: [...a.paragraphs, ...b.paragraphs],
-        newTerms: [...a.newTerms, ...b.newTerms], aligned: a.aligned && b.aligned,
-        kept: new Set([...a.kept, ...[...b.kept].map((i) => i + mid)]),
-      };
+      budget.left -= 2;
+      this.log(`${e.message}; splitting ${lines.length} paragraphs`, 'warn');
+      const mid = Math.ceil(lines.length / 2);
+      const a = await this.ask(lines.slice(0, mid), opts, signal, onStatus, budget);
+      const b = await this.ask(lines.slice(mid), opts, signal, onStatus, budget);
+      return { lines: [...a.lines, ...b.lines], terms: [...a.terms, ...b.terms], blocked: a.blocked || b.blocked };
     }
+  }
+
+  /**
+   * Translate one chunk. Good lines are always kept; only lines that are
+   * missing or still in the original language are asked for again, each time
+   * with a different request (repeating the same one tends to fail the same
+   * way): first with a reminder and more thinking, then in two halves on a
+   * fallback model. A chunk Gemini refuses entirely costs 4 requests.
+   *
+   * @param {object} o
+   * @param {string} [o.title]  chapter title, translated along with the text
+   * @param {string[]} o.paragraphs
+   * @param {Set<number>} [o.titleLines]  indexes in `paragraphs` that are chapter titles
+   * @param {string} [o.about]  what the book is about
+   * @param {string[]} [o.context]  the paragraphs just before this chunk
+   */
+  async translateChunk({ title, paragraphs, glossary, titleLines, about, context }, signal, onStatus) {
+    const offset = title ? 1 : 0;
+    const lines = paragraphs.map((text, i) => ({ text, title: !!titleLines?.has(i) }));
+    if (title) lines.unshift({ text: title, title: true });
+    const texts = lines.map((l) => l.text);
+    const base = { glossary: relevantGlossary(glossary, texts), about, context, sourceLang: detectSourceLang(texts) };
+    const out = new Array(lines.length).fill(null);
+    const terms = [];
+    const budget = { left: 14 };
+    let todo = lines.map((_, i) => i);
+    for (let round = 0; round < 3 && todo.length; round++) {
+      const mid = Math.ceil(todo.length / 2);
+      const groups = round === 2 && todo.length > 1 ? [todo.slice(0, mid), todo.slice(mid)] : [todo];
+      const failed = [];
+      let retryable = false;
+      for (const group of groups) {
+        const opts = { ...base, strict: round > 0, model: round === 2 ? this.altModel() : undefined };
+        const r = await this.ask(group.map((i) => lines[i]), opts, signal, onStatus, budget);
+        terms.push(...r.terms);
+        group.forEach((i, k) => {
+          const bad = r.lines[k] == null || lineUntranslated(texts[i], r.lines[k], this.scripts);
+          if (r.lines[k] != null && (!bad || out[i] == null)) out[i] = r.lines[k];
+          if (bad) failed.push(i);
+        });
+        if (!r.blocked) retryable = true;
+      }
+      todo = failed;
+      if (!todo.length) break;
+      const missing = todo.filter((i) => out[i] == null).length;
+      const sample = texts[todo.find((i) => out[i] != null) ?? todo[0]];
+      const what = `Gemini left ${todo.length} of ${lines.length} line(s) ${missing === todo.length ? 'out' : 'untranslated'} (e.g. "${sample.slice(0, 40)}${sample.length > 40 ? '…' : ''}")`;
+      // A stray line or two is not worth a request of its own: the final
+      // check collects them from the whole book and sends them together.
+      const few = todo.length <= Math.floor(lines.length * 0.05);
+      if (few || round === 2 || !retryable) {
+        this.log(`${what}; keeping the original for now`, 'warn');
+        break;
+      }
+      this.log(`${what}; asking again for ${todo.length === lines.length ? 'them' : 'only those lines'}`, 'warn');
+      // Since a request is needed anyway, include lines with a leftover word
+      // or a short copied line (too short to count as untranslated above).
+      const again = new Set(todo);
+      todo = lines.map((_, i) => i).filter((i) => again.has(i) || hasResidue(texts[i], out[i], this.scripts));
+    }
+    const result = out.map((l, i) => l ?? texts[i]);
+    const tp = result.slice(offset);
+    // Lines still in the original language.
+    const kept = new Set(tp.flatMap((p, i) => (lineUntranslated(paragraphs[i], p, this.scripts) ? [i] : [])));
+    return { title: title ? result[0] : '', paragraphs: tp, newTerms: terms, aligned: true, kept };
   }
 }
 

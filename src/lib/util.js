@@ -25,7 +25,7 @@ export const DEFAULT_MODELS = [
 ];
 
 export const DEFAULT_SETTINGS = {
-  settingsVersion: 2,
+  settingsVersion: 3,
   apiKey: '',
   model: 'gemini-3.5-flash-lite',
   fallbackModels: ['gemini-3.1-flash-lite', 'gemini-3.6-flash'],
@@ -33,7 +33,7 @@ export const DEFAULT_SETTINGS = {
   customLang: '',
   rpm: 10,
   concurrency: 4,
-  chunkChars: 12000,
+  chunkChars: 8000,
   thinking: 'minimal',
   bilingual: false,
   extraInstructions: '',
@@ -42,18 +42,23 @@ export const DEFAULT_SETTINGS = {
   autoGlossary: true,
 };
 
-const SETTINGS_VERSION = 2;
+const SETTINGS_VERSION = 3;
 
 export async function getSettings() {
   const stored = await api.storage.local.get('settings');
   const s = { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
-  if ((s.settingsVersion || 1) < SETTINGS_VERSION) {
+  const version = stored.settings ? stored.settings.settingsVersion || 1 : SETTINGS_VERSION;
+  if (version < SETTINGS_VERSION) {
     // v2: faster defaults (minimal thinking, bigger requests, adaptive parallelism).
-    if (s.thinking === 'low') s.thinking = 'minimal';
-    if (Number(s.chunkChars) === 6000) s.chunkChars = 12000;
-    if (Number(s.concurrency) <= 2) s.concurrency = 4;
+    if (version < 2) {
+      if (s.thinking === 'low') s.thinking = 'minimal';
+      if (Number(s.chunkChars) === 6000) s.chunkChars = 8000;
+      if (Number(s.concurrency) <= 2) s.concurrency = 4;
+    }
+    // v3: smaller requests; Gemini skipped or repeated lines in very long ones.
+    if (Number(s.chunkChars) === 12000) s.chunkChars = 8000;
     s.settingsVersion = SETTINGS_VERSION;
-    if (stored.settings) await api.storage.local.set({ settings: s });
+    await api.storage.local.set({ settings: s });
   }
   return s;
 }

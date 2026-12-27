@@ -53,7 +53,7 @@
           </select>
         </label>
       </div>
-      <p class="hint">Free-tier limits vary per model and per account. Check yours at <a href="https://aistudio.google.com/rate-limit" target="_blank" rel="noopener">aistudio.google.com/rate-limit</a> and set “Requests per minute” a bit below it. Free quotas count requests, not characters, so bigger requests (12,000 characters ≈ 2–4 chapters) stretch the daily quota further. Parallel requests adapt automatically: halved when Google says “too many requests”, then raised again.</p>
+      <p class="hint">Free-tier limits vary per model and per account. Check yours at <a href="https://aistudio.google.com/rate-limit" target="_blank" rel="noopener">aistudio.google.com/rate-limit</a> and set “Requests per minute” a bit below it. Free quotas count requests, not characters, so bigger requests stretch the daily quota further, but in very long ones Gemini skips more lines (8,000 characters ≈ 2–3 chapters is a good balance). Parallel requests adapt automatically: halved when Google says “too many requests”, then raised again.</p>
       <label class="check"><input type="checkbox" id="s-autoGlossary"> Build a name glossary automatically (keeps character names consistent across chapters)</label>
       <label>Extra instructions for the translator (optional)
         <textarea id="s-extraInstructions" rows="3" placeholder="e.g. Keep Chinese honorifics like shixiong and senior brother as pinyin. Use British spelling."></textarea>
