@@ -46,7 +46,7 @@ A **New book** page opens with the detected title and author, the chapter list, 
 While it runs:
 - Chapters are downloaded and translated in the background. Keep the tab open (it's fine in the background; Chapterbound stops the browser from unloading it to save memory while a book is running). You can **Pause**, close the tab, and come back later from **My books**. Progress is saved after every request.
 - Chapters split across several pages (`123.html → 123_2.html`, "下一页") are joined together automatically.
-- Long chapters are cut into pieces (≈12,000 characters per request by default). Paragraphs stay in the same order and the pieces are joined back together afterwards.
+- Long chapters are cut into pieces (≈8,000 characters per request by default). Paragraphs stay in the same order and the pieces are joined back together afterwards.
 - A **name glossary** is built as it goes (林动 = Lin Dong, …) and sent with every request so names stay consistent. You can edit it. Your entries always take priority.
 - Chapters that fail are marked and retried when you press **Resume** or **Retry failed chapters**.
 
