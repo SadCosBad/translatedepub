@@ -6,16 +6,19 @@ Example: open the chapter list of a Chinese web novel, click the extension, choo
 
 ## Install
 
+Download the extension first:
+1. On the [GitHub page](https://github.com/SadCosBad/translatedepub), click **Code > Download ZIP**.
+2. Unzip it somewhere you'll keep it (for example `Documents`). You get a folder named `translatedepub-main`.
+
 ### Chrome / Edge / Brave
-1. Unzip `chapterbound.zip` somewhere you'll keep it (for example `Documents/chapterbound`).
-2. Open `chrome://extensions` (Edge: `edge://extensions`).
-3. Turn on **Developer mode** (top right).
-4. Click **Load unpacked** and pick the unzipped `chapterbound` folder (the one containing `manifest.json`).
-5. Pin the 📖 icon to the toolbar. The Settings page opens by itself.
+1. Open `chrome://extensions` (Edge: `edge://extensions`).
+2. Turn on **Developer mode** (top right).
+3. Click **Load unpacked** and pick the `translatedepub-main` folder (the one containing `manifest.json`).
+4. Pin the 📖 icon to the toolbar. The Settings page opens by itself.
 
 ### Firefox
 Requires Firefox 140 or newer.
-1. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → pick `manifest.json`.
+1. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → pick `manifest.json` in the `translatedepub-main` folder.
 2. The Settings page opens by itself.
    (Temporary add-ons are removed when Firefox restarts. Your books are kept.)
 
