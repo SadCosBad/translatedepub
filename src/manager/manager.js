@@ -615,6 +615,9 @@ async function showJob(id, autoStart = false, more = false) {
   cleanupView = () => { runner.removeEventListener('update', render); runner.removeEventListener('log', onLog); };
 
   $('j-start').onclick = () => {
+    // Before anything async: a first-time download of Chrome's built-in
+    // translator (the backup for paragraphs Gemini won't translate) needs this click.
+    try { runner.job = runner.job || job; runner.prepareFallback(job); } catch { /* optional */ }
     (startAccessOk ? Promise.resolve(true) : requestAccess(accessUrls))
       .then((ok) => { if (!ok) runner.log('Website access was not granted; chapters from that site cannot be downloaded.', 'warn'); return startJob(id); })
       .catch((e) => runner.log(e.message, 'error'))
