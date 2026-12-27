@@ -3,13 +3,12 @@
 import { getJob, putJob, listChapters, putChapter, putChapters, deleteChapter } from './db.js';
 import { fetchDoc, TabRenderer } from './fetchpage.js';
 import { extractChapter, isContinuation, isMetaLine } from './extract.js';
-import { GeminiTranslator, RateLimiter, GeminiError, FATAL_KINDS, chunkParagraphs, countEchoed, detectSourceLang, lineUntranslated, targetScripts, mergeGlossary, cleanTitle, fixTitleNumber, isMessyTitle, hasResidue, msUntilPacificMidnight } from './gemini.js';
+import { GeminiTranslator, RateLimiter, GeminiError, FATAL_KINDS, chunkParagraphs, countEchoed, lineUntranslated, targetScripts, mergeGlossary, cleanTitle, fixTitleNumber, isMessyTitle, hasResidue, msUntilPacificMidnight } from './gemini.js';
 import { buildEpub } from './epub.js';
 import { langName, langCode, sleep, getSettings } from './util.js';
 
 const getSettingsSafe = () => (globalThis.chrome?.storage || globalThis.browser?.storage ? getSettings() : Promise.resolve({}));
 import { hasAccess } from './perms.js';
-import { createFallback, fallbackSource, fallbackTarget, applyGlossary, fallbackTranslate } from './fallback.js';
 
 const MAX_PAGES_PER_CHAPTER = 30;
 // Long lists of short lines are where Gemini skips or repeats lines most.
@@ -253,68 +252,6 @@ export class JobRunner extends EventTarget {
     }
   }
 
-  // Start creating the backup translator. Call it from a click handler when
-  // possible: a first-time model download needs a user click.
-  prepareFallback(job = this.job) {
-    if (this.fallback || !job || !job.targetLang || job.targetLang === 'none') return this.fallback;
-    const src = fallbackSource(detectSourceLang([job.title || '', job.description || '']));
-    if (!src) return null; // decided later from the chapter text
-    this.fallback = this.newFallback(src);
-    return this.fallback;
-  }
-
-  // A failed attempt (e.g. no click yet for the model download) is not kept,
-  // so the next Start/Resume click tries again.
-  newFallback(src) {
-    const p = createFallback(src, fallbackTarget(langCode(this.job.targetLang, this.job.customLang)), (m, l) => this.log(m, l))
-      .then((t) => { if (!t && this.fallback === p) this.fallback = null; return t; });
-    return p;
-  }
-
-  // Last resort for single paragraphs and titles Gemini still would not
-  // translate: Chrome's built-in translator, with the glossary names put in.
-  async fallbackLeftovers() {
-    const scripts = this.translator?.scripts;
-    const items = [];
-    for (const ch of this.chapters) {
-      if (ch.skip || ch.status !== 'translated' || !ch.tParagraphs) continue;
-      ch.paragraphs.forEach((p, k) => { if (lineUntranslated(p, ch.tParagraphs[k], scripts)) items.push({ ch, k, src: p }); });
-      if (ch.title && lineUntranslated(ch.title, ch.tTitle || ch.title, scripts)) items.push({ ch, k: 'title', src: ch.title });
-    }
-    if (!items.length) return;
-    if (!this.fallback) {
-      const src = fallbackSource(detectSourceLang(items.map((i) => i.src)));
-      this.fallback = this.newFallback(src);
-    }
-    const tr = await this.fallback;
-    if (!tr) {
-      this.log(`No backup translator in this browser (Chrome's built-in translator needs desktop Chrome 138 or newer); ${items.length} line(s) stay untranslated.`, 'warn');
-      return;
-    }
-    this.setStatus(`Final check: ${items.length} line(s) with Chrome's built-in translator…`);
-    const done = new Map();
-    for (const it of items) {
-      if (this.abort.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      let out = '';
-      try {
-        out = String(await fallbackTranslate(tr, applyGlossary(it.src, this.job.glossary)) || '').trim();
-      } catch (e) {
-        this.log(`Chrome's built-in translator failed on chapter ${it.ch.index + 1}: ${e.message || e.name}`, 'warn');
-        continue;
-      }
-      if (!out || lineUntranslated(it.src, out, scripts)) continue;
-      if (it.k === 'title') it.ch.tTitle = out;
-      else it.ch.tParagraphs[it.k] = out;
-      it.ch.fallbackLines = (it.ch.fallbackLines || 0) + 1;
-      done.set(it.ch, (done.get(it.ch) || 0) + 1);
-    }
-    for (const [ch, n] of done) {
-      await putChapter(ch);
-      this.log(`Chapter ${ch.index + 1}: ${n} line(s) Gemini would not translate were translated with Chrome's built-in translator`, 'warn');
-    }
-    this.emit();
-  }
-
   // At the very end: for every chapter that is still failed or partly
   // untranslated, work out the most likely reason and what to do about it.
   // Saved on the chapter (shown when hovering it in the list) and logged.
@@ -401,7 +338,6 @@ export class JobRunner extends EventTarget {
       if (this.abort.signal.aborted) throw new DOMException('Aborted', 'AbortError');
     }
     await this.patchLeftovers();
-    await this.fallbackLeftovers();
     await this.diagnose();
   }
 
