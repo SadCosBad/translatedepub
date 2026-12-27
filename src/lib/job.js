@@ -2,8 +2,8 @@
 // IndexedDB so work can be paused and resumed at any time.
 import { getJob, putJob, listChapters, putChapter, putChapters, deleteChapter } from './db.js';
 import { fetchDoc, TabRenderer } from './fetchpage.js';
-import { extractChapter, isContinuation } from './extract.js';
-import { GeminiTranslator, RateLimiter, GeminiError, FATAL_KINDS, chunkParagraphs, countEchoed, mergeGlossary, msUntilPacificMidnight } from './gemini.js';
+import { extractChapter, isContinuation, isMetaLine } from './extract.js';
+import { GeminiTranslator, RateLimiter, GeminiError, FATAL_KINDS, chunkParagraphs, countEchoed, lineUntranslated, targetScripts, mergeGlossary, msUntilPacificMidnight } from './gemini.js';
 import { buildEpub } from './epub.js';
 import { langName, langCode, sleep, getSettings } from './util.js';
 
@@ -95,9 +95,10 @@ export class JobRunner extends EventTarget {
       if (ch.status === 'error') { ch.status = ch.paragraphs?.length ? 'fetched' : 'pending'; ch.error = ''; }
       // Paid chapters get another try (the user may have logged in / subscribed since).
       if (ch.status === 'locked') { ch.status = 'pending'; ch.error = ''; }
+      if (ch.paragraphs?.length) await this.repairMetaLines(ch);
       // Chapters saved as "translated" although Gemini only repeated the
       // original text (older versions did not check): translate them again.
-      if (ch.status === 'translated' && isMostlyUntranslated(ch.paragraphs, ch.tParagraphs)) {
+      if (ch.status === 'translated' && isMostlyUntranslated(ch.paragraphs, ch.tParagraphs, langCode(this.job.targetLang, this.job.customLang))) {
         Object.assign(ch, { status: 'fetched', tParts: null, chunks: null, tParagraphs: null, tTitle: null, error: '' });
         await putChapter(ch);
         this.log(`Chapter ${ch.index + 1} was saved in the original language; it will be translated again`, 'warn');
@@ -120,6 +121,7 @@ export class JobRunner extends EventTarget {
         apiKey: settings.apiKey,
         models: [settings.model, ...(settings.fallbackModels || [])].filter((m, i, a) => m && a.indexOf(m) === i),
         targetLang: langName(this.job.targetLang, this.job.customLang),
+        targetCode: langCode(this.job.targetLang, this.job.customLang),
         limiter: this.limiter,
         thinking: settings.thinking,
         extraInstructions: settings.extraInstructions,
@@ -132,9 +134,7 @@ export class JobRunner extends EventTarget {
     this.renderer = (this.job.fetchMode || settings.fetchMode) === 'tab' ? new TabRenderer() : null;
     this.emit();
 
-    const loops = [this.crawlLoop().finally(() => { this.crawlDone = true; this.kick(); this.renderer?.close(); })];
     if (doTranslate) {
-      loops.push(this.translateBookTitle());
       // Adaptive concurrency: start at the maximum, halve on "too many
       // requests", and creep back up after a run of successes. The RPM limiter
       // still caps the overall request rate.
@@ -142,11 +142,16 @@ export class JobRunner extends EventTarget {
       this.parallel = this.maxParallel;
       this.active = 0;
       this.okStreak = 0;
-      for (let i = 0; i < this.maxParallel; i++) loops.push(this.translateLoop(i));
     }
-    const results = await Promise.allSettled(loops);
+    let fatal = await this.runLoops(doTranslate, true);
+    if (!fatal && !this.abort.signal.aborted && doTranslate) {
+      try {
+        await this.finalCheck();
+      } catch (e) {
+        if (e.name !== 'AbortError') fatal = { reason: e };
+      }
+    }
     this.running = false;
-    const fatal = results.find((r) => r.status === 'rejected' && r.reason?.name !== 'AbortError');
     if (fatal) {
       const e = fatal.reason;
       if (e instanceof GeminiError && e.kind === 'daily-quota') {
@@ -168,11 +173,125 @@ export class JobRunner extends EventTarget {
       const failed = chs.filter((c) => c.status === 'error').length;
       const locked = chs.filter((c) => c.status === 'locked').length;
       if (locked) this.log(`${locked} paid/locked chapter(s) were skipped. Log in and subscribe on the site, then press Resume to fetch them.`, 'warn');
-      this.job.status = failed ? 'partial' : 'done';
-      this.log(failed ? `Finished with ${failed} failed chapter(s). Press Resume to retry them.` : 'All chapters done. Build the EPUB!');
+      const rep = doTranslate ? translationReport(this.job, chs) : null;
+      const left = rep && (rep.notTranslated.length || rep.leftover.length || rep.titles.length);
+      this.job.status = failed || left ? 'partial' : 'done';
+      if (rep) this.log(`Final check: ${describeReport(rep)}`, left ? 'warn' : 'info');
+      this.log(failed ? `Finished with ${failed} failed chapter(s). Press Resume to retry them.`
+        : left ? 'Finished, but some text is still untranslated. Press Resume to try it again.' : 'All chapters done. Build the EPUB!');
     }
     await this.saveJob();
     this.setStatus('');
+  }
+
+  // Older versions kept "2019-07-20 作者： …" lines in the text and sometimes
+  // used one as the chapter title. Remove them, take the real chapter heading
+  // from the first lines when there is one, and keep the translation aligned.
+  async repairMetaLines(ch) {
+    const aligned = ch.tParagraphs?.length === ch.paragraphs.length;
+    let changed = false;
+    const keep = ch.paragraphs.map((p) => !isMetaLine(p));
+    if (isMetaLine(ch.title || '')) {
+      const k = ch.paragraphs.slice(0, 4).findIndex((p, i) => keep[i] && p.length < 120 && /第[\d零〇一二三四五六七八九十百千万两]+[章节回卷话]|chapter\s*\d+|^\d+[.:、]/i.test(p));
+      const hint = ch.titleHint && !isMetaLine(ch.titleHint) ? ch.titleHint : '';
+      if (k >= 0) {
+        ch.title = ch.paragraphs[k];
+        ch.tTitle = aligned ? ch.tParagraphs[k] : null;
+        keep[k] = false;
+      } else if (hint) {
+        ch.title = hint;
+        ch.tTitle = null;
+      }
+      changed = !isMetaLine(ch.title);
+    }
+    if (keep.includes(false)) {
+      if (aligned) ch.tParagraphs = ch.tParagraphs.filter((_, i) => keep[i]);
+      ch.paragraphs = ch.paragraphs.filter((_, i) => keep[i]);
+      changed = true;
+    }
+    if (!changed) return;
+    if (ch.status === 'translated' && !aligned) {
+      Object.assign(ch, { status: 'fetched', tParagraphs: null, tTitle: null });
+    }
+    if (ch.status !== 'translated') { ch.tParts = null; ch.chunks = null; }
+    await putChapter(ch);
+  }
+
+  // Run the download loop and the translation workers until they all stop.
+  // Returns the first real error (not a pause), if any.
+  async runLoops(doTranslate, first) {
+    this.crawlDone = false;
+    const loops = [this.crawlLoop().finally(() => { this.crawlDone = true; this.kick(); this.renderer?.close(); })];
+    if (doTranslate) {
+      if (first) loops.push(this.translateBookTitle());
+      for (let i = 0; i < this.maxParallel; i++) loops.push(this.translateLoop(i));
+    }
+    const results = await Promise.allSettled(loops);
+    return results.find((r) => r.status === 'rejected' && r.reason?.name !== 'AbortError') || null;
+  }
+
+  // Once everything has been through the normal pipeline, look at the whole
+  // book again: give failed chapters one more round, then re-translate any
+  // paragraphs that are still in the original language inside chapters that
+  // are otherwise translated. Whatever is still left is reported at the end.
+  async finalCheck() {
+    const retry = this.chapters.filter((c) => !c.skip && c.status === 'error');
+    if (retry.length) {
+      this.log(`Final check: trying ${retry.length} failed chapter(s) once more`);
+      for (const ch of retry) {
+        Object.assign(ch, { status: ch.paragraphs?.length ? 'fetched' : 'pending', error: '', tParts: null, chunks: null, untranslatedTries: 0 });
+        await putChapter(ch);
+      }
+      const fatal = await this.runLoops(true, false);
+      if (fatal) throw fatal.reason;
+      if (this.abort.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    }
+    await this.patchLeftovers();
+  }
+
+  async patchLeftovers() {
+    const scripts = this.translator.scripts;
+    const items = [];
+    for (const ch of this.chapters) {
+      if (ch.skip || ch.status !== 'translated' || !ch.tParagraphs) continue;
+      ch.paragraphs.forEach((p, k) => { if (lineUntranslated(p, ch.tParagraphs[k], scripts)) items.push({ ch, k }); });
+      if (ch.title && lineUntranslated(ch.title, ch.tTitle || ch.title, scripts)) items.push({ ch, k: 'title' });
+    }
+    if (!items.length) return;
+    this.log(`Final check: ${items.length} title(s)/paragraph(s) are still in the original language; translating them again`);
+    const budget = Number(this.settings.chunkChars) || 12000;
+    const groups = [];
+    let cur = [], len = 0;
+    for (const it of items) {
+      const n = (it.k === 'title' ? it.ch.title : it.ch.paragraphs[it.k]).length;
+      if (cur.length && (len + n > budget || cur.length >= 200)) { groups.push(cur); cur = []; len = 0; }
+      cur.push(it); len += n;
+    }
+    if (cur.length) groups.push(cur);
+    let fixed = 0;
+    for (const [g, group] of groups.entries()) {
+      let r;
+      try {
+        r = await this.translator.translateChunk({
+          paragraphs: group.map(({ ch, k }) => (k === 'title' ? ch.title : ch.paragraphs[k])), glossary: this.job.glossary || [],
+        }, this.abort.signal, (st) => this.setStatus(`Final check${groups.length > 1 ? ` (${g + 1}/${groups.length})` : ''}: ${st}`));
+      } catch (e) {
+        if (e.name === 'AbortError' || (e instanceof GeminiError && FATAL_KINDS.includes(e.kind))) throw e;
+        this.log(`Final check: could not translate ${group.length} leftover paragraph(s): ${e.message}`, 'warn');
+        continue;
+      }
+      const touched = new Set();
+      group.forEach(({ ch, k }, j) => {
+        if (r.kept.has(j) || !r.paragraphs[j]) return;
+        if (k === 'title') ch.tTitle = r.paragraphs[j];
+        else ch.tParagraphs[k] = r.paragraphs[j];
+        touched.add(ch);
+        fixed++;
+      });
+      for (const ch of touched) await putChapter(ch);
+      this.emit();
+    }
+    this.log(`Final check: translated ${fixed} of ${items.length} leftover title(s)/paragraph(s)`);
   }
 
   pause() {
@@ -213,7 +332,8 @@ export class JobRunner extends EventTarget {
       ex = extractChapter(doc, finalUrl, opts);
     }
     const paragraphs = [...ex.paragraphs];
-    const title = ch.titleHint && ch.titleHint.length > ex.title.length ? ch.titleHint : ex.title;
+    const hint = ch.titleHint && !isMetaLine(ch.titleHint) ? ch.titleHint : '';
+    const title = hint && hint.length > ex.title.length ? hint : ex.title;
     const seen = new Set([ch.url, finalUrl]);
     // Split "next" links into "next page of this chapter" and "next chapter".
     const pick = (e) => {
@@ -236,7 +356,27 @@ export class JobRunner extends EventTarget {
       pages++;
       ({ cont, nextCh } = pick(ex));
     }
-    return { title: ch.titleHint || title, paragraphs, nextUrl: nextCh?.url || null, locked: ex.locked };
+    return { title: hint || title, paragraphs, nextUrl: nextCh?.url || null, locked: ex.locked };
+  }
+
+  // The book is being continued: the last chapter had no "next" link when it
+  // was downloaded, but newer chapters may have been published since.
+  async recheckNext(last, urls) {
+    if (!last.nextUrl) {
+      this.setStatus('Looking for newer chapters…');
+      try {
+        const { nextUrl } = await this.fetchChapter(last);
+        last.nextUrl = nextUrl && !urls.has(nextUrl) ? nextUrl : null;
+        await putChapter(last);
+        if (!last.nextUrl) this.log('No newer chapter is linked from the last one yet.', 'warn');
+      } catch (e) {
+        if (e.name === 'AbortError') throw e;
+        this.log(`Could not look for newer chapters: ${e.message}`, 'error');
+        return; // keep the flag so the next Resume tries again
+      }
+    }
+    this.job.recheckNext = false;
+    await this.saveJob();
   }
 
   async crawlLoop() {
@@ -248,6 +388,7 @@ export class JobRunner extends EventTarget {
       if (!ch) {
         // Follow-the-next-link mode: discover the next chapter.
         const last = this.chapters[this.chapters.length - 1];
+        if (this.job.mode === 'follow' && last && this.job.recheckNext) await this.recheckNext(last, urls);
         if (this.job.mode !== 'follow' || !last?.nextUrl || urls.has(last.nextUrl)) break;
         if (this.chapters.length >= (this.job.maxChapters || 5000)) { this.log('Reached the chapter limit'); break; }
         ch = { jobId: this.jobId, index: this.chapters.length, url: last.nextUrl, status: 'pending', discovered: true };
@@ -451,12 +592,20 @@ export class JobRunner extends EventTarget {
       if (ch.chunks.every((_, k) => ch.tParts[k])) {
         const tParagraphs = ch.tParts.flatMap((p) => p.paragraphs);
         const kept = ch.tParts.reduce((n, p) => n + (p.kept || 0), 0);
-        if (isMostlyUntranslated(ch.paragraphs, tParagraphs)) {
-          // Never mark a chapter done when it is still in the original language:
-          // show it as failed so Resume / "Retry failed" translates it again.
-          Object.assign(ch, { status: 'error', tParts: null, chunks: null, error: 'Translation failed: Gemini kept returning the original text' });
-          this.log(`Chapter ${ch.index + 1}: ${ch.error}`, 'error');
+        if (isMostlyUntranslated(ch.paragraphs, tParagraphs, this.translator.targetCode)) {
+          // Never mark a chapter done when it is still in the original language.
+          // Queue it again right away (it may have been one bad chapter in a
+          // batch that was otherwise fine); after 3 tries show it as failed.
+          ch.tParts = null; ch.chunks = null;
+          ch.untranslatedTries = (ch.untranslatedTries || 0) + 1;
+          if (ch.untranslatedTries < 3) {
+            this.log(`Chapter ${ch.index + 1} came back in the original language; translating it again`, 'warn');
+          } else {
+            Object.assign(ch, { status: 'error', untranslatedTries: 0, error: 'Translation failed: Gemini kept returning the original text' });
+            this.log(`Chapter ${ch.index + 1}: ${ch.error}`, 'error');
+          }
         } else {
+          ch.untranslatedTries = 0;
           ch.tParagraphs = tParagraphs;
           ch.aligned = ch.tParts.every((p) => p.aligned);
           ch.tTitle = ch.tTitle || ch.title;
@@ -479,10 +628,37 @@ export class JobRunner extends EventTarget {
 }
 
 // True when most real sentences of a chapter are identical to the original.
-export function isMostlyUntranslated(paragraphs, tParagraphs) {
+export function isMostlyUntranslated(paragraphs, tParagraphs, targetCode) {
   if (!paragraphs?.length || !tParagraphs?.length) return false;
-  const { considered, echoed } = countEchoed(paragraphs, tParagraphs);
-  return considered >= 2 && echoed / considered >= 0.5;
+  const { considered, echoed } = countEchoed(paragraphs, tParagraphs, targetScripts(targetCode));
+  // Half the chapter, or a large block of it (e.g. the second half was left untranslated).
+  return considered >= 2 && (echoed / considered >= 0.5 || (echoed >= 5 && echoed / considered >= 0.2));
+}
+
+// What is still not translated: chapters that are not translated at all,
+// and translated chapters with paragraphs still in the original language.
+export function translationReport(job, chapters, { range } = {}) {
+  const scripts = targetScripts(langCode(job.targetLang, job.customLang));
+  const rep = { notTranslated: [], leftover: [], paragraphs: 0, titles: [] };
+  for (const c of chapters) {
+    if (c.skip || c.status === 'locked' || !c.paragraphs?.length) continue;
+    if (range && (c.index + 1 < range[0] || c.index + 1 > range[1])) continue;
+    if (c.status !== 'translated') { rep.notTranslated.push(c.index + 1); continue; }
+    if (c.title && lineUntranslated(c.title, c.tTitle || c.title, scripts)) rep.titles.push(c.index + 1);
+    const n = c.paragraphs.filter((p, k) => lineUntranslated(p, c.tParagraphs?.[k], scripts)).length;
+    if (n) { rep.leftover.push({ chapter: c.index + 1, count: n }); rep.paragraphs += n; }
+  }
+  return rep;
+}
+
+const listNums = (a) => (a.length > 12 ? `${a.slice(0, 12).join(', ')} and ${a.length - 12} more` : a.join(', '));
+
+export function describeReport(rep) {
+  const parts = [];
+  if (rep.notTranslated.length) parts.push(`${rep.notTranslated.length} chapter(s) not translated (${listNums(rep.notTranslated)})`);
+  if (rep.titles.length) parts.push(`${rep.titles.length} chapter title(s) not translated (${listNums(rep.titles)})`);
+  if (rep.leftover.length) parts.push(`${rep.paragraphs} paragraph(s) still in the original language in ${rep.leftover.length} chapter(s) (${listNums(rep.leftover.map((l) => l.chapter))})`);
+  return parts.length ? parts.join('; ') : 'everything is translated';
 }
 
 // ---------- helpers used by the UI ----------
@@ -504,7 +680,7 @@ export async function jobProgress(jobId) {
   return { progress: p, chapters: chs };
 }
 
-export async function exportEpub(job, { includeUntranslated = true, bilingual = false, range } = {}) {
+export async function exportEpub(job, { includeUntranslated = true, bilingual = false, range, titleSuffix = '' } = {}) {
   let chs = (await listChapters(job.id)).filter((c) => !c.skip && c.status !== 'locked' && c.paragraphs?.length);
   if (range) chs = chs.filter((c) => c.index + 1 >= range[0] && c.index + 1 <= range[1]);
   const translating = job.targetLang && job.targetLang !== 'none';
@@ -512,17 +688,17 @@ export async function exportEpub(job, { includeUntranslated = true, bilingual = 
   let untranslated = 0;
   for (const c of chs) {
     if (translating && c.status === 'translated') {
-      chapters.push({ title: c.tTitle || c.title, paragraphs: c.tParagraphs, original: bilingual ? c.paragraphs : null });
+      chapters.push({ title: c.tTitle || c.title || `Chapter ${c.index + 1}`, paragraphs: c.tParagraphs, original: bilingual ? c.paragraphs : null });
     } else if (!translating || includeUntranslated) {
       if (translating) untranslated++;
-      chapters.push({ title: c.title, paragraphs: c.paragraphs });
+      chapters.push({ title: c.title || `Chapter ${c.index + 1}`, paragraphs: c.paragraphs });
     }
   }
   if (!chapters.length) throw new Error('No downloaded chapters yet.');
   const lang = translating ? langCode(job.targetLang, job.customLang) : (job.sourceLang || 'und');
   const blob = await buildEpub({
-    title: (translating && job.translatedTitle) || job.title,
-    originalTitle: job.title,
+    title: ((translating && job.translatedTitle) || job.title) + titleSuffix,
+    originalTitle: translating && job.translatedTitle ? job.title : '',
     author: job.author,
     description: (translating && job.translatedDescription) || job.description,
     sourceUrl: job.sourceUrl,

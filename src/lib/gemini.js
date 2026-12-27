@@ -149,16 +149,65 @@ export function parseNumbered(text, n) {
   return { title, paragraphs: out, terms };
 }
 
-// Lines Gemini sent back unchanged instead of translating. Short lines
-// (names, numbers, symbols) are ignored since copying those is legitimate.
+// ---------- "is this line actually translated?" ----------
 const normLine = (t) => String(t ?? '').replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
-export function countEchoed(src, out) {
+
+// Writing systems each target language is written in. A translation into
+// English should contain (almost) no Chinese characters, and so on.
+const SCRIPT_RE = {
+  Latin: /\p{Script=Latin}/u, Han: /\p{Script=Han}/u, Kana: /[\p{Script=Hiragana}\p{Script=Katakana}]/u,
+  Hangul: /\p{Script=Hangul}/u, Cyrillic: /\p{Script=Cyrillic}/u, Arabic: /\p{Script=Arabic}/u,
+  Thai: /\p{Script=Thai}/u, Greek: /\p{Script=Greek}/u, Hebrew: /\p{Script=Hebrew}/u,
+  Devanagari: /\p{Script=Devanagari}/u, Bengali: /\p{Script=Bengali}/u,
+};
+export function targetScripts(code) {
+  const c = String(code || '').toLowerCase();
+  const base = c.split('-')[0];
+  if (base === 'zh') return ['Han'];
+  if (base === 'ja') return ['Han', 'Kana'];
+  if (base === 'ko') return ['Hangul', 'Han'];
+  const map = { ru: 'Cyrillic', uk: 'Cyrillic', ar: 'Arabic', fa: 'Arabic', hi: 'Devanagari', bn: 'Bengali',
+    th: 'Thai', el: 'Greek', he: 'Hebrew' };
+  if (map[base]) return [map[base]];
+  const latin = ['en', 'es', 'fr', 'de', 'pt', 'it', 'nl', 'pl', 'tr', 'id', 'ms', 'vi', 'fil', 'sv', 'no', 'nb', 'nn', 'da', 'fi', 'cs', 'hu', 'ro'];
+  return latin.includes(base) ? ['Latin'] : null; // unknown: only the "unchanged" check applies
+}
+
+// Letters of a text that are not in the target language's writing systems.
+function foreignLetters(text, scripts) {
+  let foreign = 0, letters = 0;
+  for (const ch of String(text ?? '')) {
+    if (!/\p{L}/u.test(ch)) continue;
+    letters++;
+    if (!scripts.some((sc) => SCRIPT_RE[sc].test(ch))) foreign++;
+  }
+  return { foreign, letters };
+}
+
+const isCJK = (t) => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(t);
+
+// Is output line `o` still (mostly) the untranslated source line `s`?
+// Either Gemini copied it, or most of its letters are still in a writing
+// system the target language does not use (e.g. Chinese left in an English
+// line). Returns null for lines too short to judge (names, numbers, symbols).
+export function lineUntranslated(s, o, scripts) {
+  const a = normLine(s);
+  if (o == null || a.length < (isCJK(a) ? 4 : 8)) return null;
+  if (normLine(o) === a) return true;
+  if (!scripts) return false;
+  const src = foreignLetters(s, scripts);
+  if (src.foreign < 4) return false; // the source line was already in the target script
+  const out = foreignLetters(o, scripts);
+  return out.foreign >= 4 && out.foreign >= out.letters * 0.3;
+}
+
+export function countEchoed(src, out, scripts = null) {
   let considered = 0, echoed = 0;
   src.forEach((s, i) => {
-    const a = normLine(s);
-    if (a.length < 8 || out[i] == null) return;
+    const u = lineUntranslated(s, out[i], scripts);
+    if (u == null) return;
     considered++;
-    if (normLine(out[i]) === a) echoed++;
+    if (u) echoed++;
   });
   return { considered, echoed };
 }
@@ -187,6 +236,7 @@ export class GeminiTranslator {
    * @param {string} o.apiKey
    * @param {string[]} o.models  primary model first, then fallbacks
    * @param {string} o.targetLang  language name, e.g. "English"
+   * @param {string} [o.targetCode]  language code, e.g. "en" (enables the writing-system check)
    * @param {RateLimiter} o.limiter
    * @param {string} [o.thinking]  '' | 'minimal' | 'low' | 'medium' | 'high'
    * @param {string} [o.extraInstructions]
@@ -195,6 +245,7 @@ export class GeminiTranslator {
    */
   constructor(o) {
     Object.assign(this, { thinking: 'minimal', autoGlossary: true, log: () => {} }, o);
+    this.scripts = targetScripts(this.targetCode);
     this.modelIndex = 0;
     this.noThinkingConfig = new Set();
     this.dailyExhausted = new Set();
@@ -254,6 +305,13 @@ export class GeminiTranslator {
     }
     const n = input.paragraphs.length;
     const parsed = parseNumbered(text, n);
+    // Batches of short chapters have no [T] line: the first chapter's title is
+    // line [1]. Gemini sometimes answers that line as "[T] …" because it looks
+    // like a title; it belongs in line 1, not dropped as a missing line.
+    if (!input.title && parsed.title && parsed.paragraphs[0] == null) {
+      parsed.paragraphs[0] = parsed.title;
+      parsed.title = '';
+    }
     const missing = parsed.paragraphs.filter((p) => p == null).length;
     // Tolerate a stray missing line or two (kept in the original language);
     // more than that means the answer is unusable, so retry / split.
@@ -263,7 +321,7 @@ export class GeminiTranslator {
     // The format check alone accepts an answer that just repeats the input.
     // If a good share of the real sentences came back unchanged, treat the
     // answer as untranslated so it is retried (and split) instead of saved.
-    const { considered, echoed } = countEchoed(input.paragraphs, parsed.paragraphs);
+    const { considered, echoed } = countEchoed(input.paragraphs, parsed.paragraphs, this.scripts);
     if (echoed && echoed >= Math.max(1, Math.ceil(considered * 0.3))) {
       throw new GeminiError(`Gemini returned ${echoed} of ${considered} lines untranslated`, { kind: 'echo' });
     }
@@ -327,7 +385,7 @@ export class GeminiTranslator {
       const out = await this.call(input, signal, onStatus);
       let tp = out.paragraphs.map((p) => String(p ?? ''));
       // Lines left in the original language (a stray missing line or two).
-      const kept = new Set(out.paragraphs.flatMap((p, i) => (p === paragraphs[i] && normLine(p).length >= 8 ? [i] : [])));
+      const kept = new Set(out.paragraphs.flatMap((p, i) => (lineUntranslated(paragraphs[i], p, this.scripts) ? [i] : [])));
       return { title: out.title || '', paragraphs: tp, newTerms: Array.isArray(out.new_terms) ? out.new_terms : [], aligned: tp.length === paragraphs.length, kept };
     } catch (e) {
       if (!(e instanceof GeminiError) || !['blocked', 'truncated', 'parse', 'echo'].includes(e.kind)) throw e;

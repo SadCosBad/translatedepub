@@ -20,7 +20,7 @@ function fakeGemini({ delay = 30, fail } = {}) {
     if (fail) return new Response(JSON.stringify(fail.body), { status: fail.status });
     const body = JSON.parse(init.body);
     const text = body.contents[0].parts[0].text.split('\n').slice(1)
-      .filter((l) => /^\[(T|\d+)\] /.test(l)).map((l) => l.replace(/^(\[(?:T|\d+)\] )/, '$1EN:')).join('\n');
+      .filter((l) => /^\[(T|\d+)\] /.test(l)).map((l) => l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line')).join('\n');
     return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), { status: 200 });
   };
   return () => calls;
@@ -114,7 +114,7 @@ function echoingGemini(echoCalls) {
     const body = JSON.parse(init.body);
     const echo = calls <= echoCalls;
     const text = body.contents[0].parts[0].text.split('\n').slice(1)
-      .filter((l) => /^\[(T|\d+)\] /.test(l)).map((l) => (echo ? l : l.replace(/^(\[(?:T|\d+)\] )/, '$1EN:'))).join('\n');
+      .filter((l) => /^\[(T|\d+)\] /.test(l)).map((l) => (echo ? l : l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line'))).join('\n');
     return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), { status: 200 });
   };
   return () => calls;
@@ -144,11 +144,170 @@ test('chapters saved in the original language by an older version are translated
   const id = await makeJob(3);
   const chs = await listChapters(id);
   chs[1].status = 'translated'; chs[1].tParagraphs = chs[1].paragraphs.slice(); chs[1].tTitle = chs[1].title;
-  chs[2].status = 'translated'; chs[2].tParagraphs = chs[2].paragraphs.map((p) => 'EN:' + p); chs[2].tTitle = 'x';
+  chs[2].status = 'translated'; chs[2].tParagraphs = chs[2].paragraphs.map(() => 'EN:done'); chs[2].tTitle = 'x';
   await putChapters(chs);
   const r = new JobRunner(id);
   await r.start(settings);
   const after = await listChapters(id);
   assert.ok(after.every((c) => c.status === 'translated'));
   assert.ok(after[1].tParagraphs.every((p) => p.startsWith('EN:')), 'echoed chapter redone');
+});
+
+const { lineUntranslated } = await import(`${EXT}/src/lib/gemini.js`);
+
+test('lines still in the original writing system count as untranslated', () => {
+  const s = '他走进了房间，看见了她站在窗前。';
+  const en = ['Latin'];
+  assert.equal(lineUntranslated(s, 'He walked into the room and saw her by the window.', en), false);
+  assert.equal(lineUntranslated(s, 'He walked in, 看见了她站在窗前。', en), true, 'half Chinese');
+  assert.equal(lineUntranslated(s, '他走进了房间，看见了她站在窗前', en), true, 'copied');
+  assert.equal(lineUntranslated(s, 'Zhang San (张三) walked into the room and saw her.', en), false, 'a name in brackets is fine');
+  assert.equal(lineUntranslated('嗯。', '嗯。', en), null, 'too short to judge');
+  assert.equal(lineUntranslated(s, 'He walked in, 看见了她站在窗前。', null), false, 'unknown target: only exact copies count');
+});
+
+test('one chapter left untranslated inside an otherwise good batch is queued again', async () => {
+  // Every first answer leaves chapter "第3章" in Chinese; the request as a whole passes.
+  let calls = 0;
+  const seen = new Set();
+  globalThis.fetch = async (url, init) => {
+    calls++;
+    const lines = JSON.parse(init.body).contents[0].parts[0].text.split('\n').slice(1).filter((l) => /^\[(T|\d+)\] /.test(l));
+    let inCh3 = false;
+    const text = lines.map((l) => {
+      if (/^\[\d+\] 第\d+章$/.test(l)) inCh3 = /第3章$/.test(l);
+      const echo = inCh3 && !seen.has('3');
+      return echo ? l : l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line');
+    }).join('\n');
+    if (lines.some((l) => /第3章$/.test(l))) seen.add('3');
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), { status: 200 });
+  };
+  const id = await makeJob(6);
+  const r = new JobRunner(id);
+  await r.start({ ...settings, chunkChars: 100000, concurrency: 1 });
+  const chs = await listChapters(id);
+  assert.equal((await getJob(id)).status, 'done');
+  assert.ok(chs.every((c) => c.status === 'translated'), chs.map((c) => c.status).join());
+  assert.ok(chs[2].tParagraphs.every((p) => p.startsWith('EN:')), 'chapter 3 redone');
+  assert.equal(calls, 2);
+});
+
+test('Resume also redoes chapters that were saved half in the original language', async () => {
+  globalThis.fetch = async (url, init) => {
+    const text = JSON.parse(init.body).contents[0].parts[0].text.split('\n').slice(1)
+      .filter((l) => /^\[(T|\d+)\] /.test(l)).map((l) => l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line')).join('\n');
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), { status: 200 });
+  };
+  const id = await makeJob(2);
+  const chs = await listChapters(id);
+  chs[0].status = 'translated'; chs[0].tTitle = 'x';
+  chs[0].tParagraphs = chs[0].paragraphs.map((p, k) => (k < 2 ? 'EN:ok' : 'Some words ' + p));
+  await putChapters(chs);
+  await new JobRunner(id).start(settings);
+  const after = await listChapters(id);
+  assert.ok(after[0].tParagraphs.every((p) => p.startsWith('EN:translated')), after[0].tParagraphs.join('|'));
+});
+
+// ---------- final check ----------
+const { translationReport } = await import(`${EXT}/src/lib/job.js`);
+const okLine = (l) => l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line');
+const reply = (text) => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), { status: 200 });
+const inputLines = (init) => JSON.parse(init.body).contents[0].parts[0].text.split('\n').slice(1).filter((l) => /^\[(T|\d+)\] /.test(l));
+
+test('final check gives failed chapters one more try before finishing', async () => {
+  let failedOnce = false;
+  globalThis.fetch = async (url, init) => {
+    const lines = inputLines(init);
+    if (!failedOnce && lines.some((l) => l.includes('段落1-0'))) {
+      failedOnce = true;
+      return new Response(JSON.stringify({ error: { message: 'Invalid argument' } }), { status: 400 });
+    }
+    return reply(lines.map(okLine).join('\n'));
+  };
+  const id = await makeJob(3);
+  await new JobRunner(id).start({ ...settings, chunkChars: 100, concurrency: 1 });
+  const chs = await listChapters(id);
+  assert.ok(failedOnce);
+  assert.ok(chs.every((c) => c.status === 'translated'), chs.map((c) => c.status).join());
+  assert.equal((await getJob(id)).status, 'done');
+});
+
+test('final check re-translates single paragraphs left in the original language', async () => {
+  let leftOnce = false;
+  globalThis.fetch = async (url, init) => {
+    const lines = inputLines(init);
+    return reply(lines.map((l) => {
+      if (!leftOnce && l.includes('段落0-7')) { leftOnce = true; return l; }
+      return okLine(l);
+    }).join('\n'));
+  };
+  const id = await makeJob(1);
+  const chs = await listChapters(id);
+  chs[0].paragraphs = Array.from({ length: 30 }, (_, k) => `段落0-${k}`.repeat(10));
+  await putChapters(chs);
+  await new JobRunner(id).start({ ...settings, chunkChars: 100000 });
+  const [ch] = await listChapters(id);
+  assert.ok(leftOnce, 'one paragraph was left untranslated by the first answer');
+  assert.equal(ch.status, 'translated');
+  assert.ok(ch.tParagraphs.every((p) => p.startsWith('EN:')), 'leftover paragraph fixed');
+  assert.equal((await getJob(id)).status, 'done');
+});
+
+test('a paragraph that never translates is reported and the job is not marked done', async () => {
+  globalThis.fetch = async (url, init) => reply(inputLines(init).map((l) => (l.includes('段落0-7') ? l : okLine(l))).join('\n'));
+  const id = await makeJob(1);
+  const chs = await listChapters(id);
+  chs[0].paragraphs = Array.from({ length: 30 }, (_, k) => `段落0-${k}`.repeat(10));
+  await putChapters(chs);
+  const r = new JobRunner(id);
+  await r.start({ ...settings, chunkChars: 100000 });
+  const job = await getJob(id);
+  assert.equal(job.status, 'partial');
+  const rep = translationReport(job, await listChapters(id));
+  assert.deepEqual(rep.leftover, [{ chapter: 1, count: 1 }]);
+  assert.ok(r.logs.some((l) => /Final check: 1 paragraph\(s\) still in the original language/.test(l.msg)));
+});
+
+// ---------- titles ----------
+const { GeminiTranslator, RateLimiter } = await import(`${EXT}/src/lib/gemini.js`);
+const { isMetaLine } = await import(`${EXT}/src/lib/extract.js`);
+
+test('a batch whose first title comes back as "[T] …" keeps that title', async () => {
+  globalThis.fetch = async (url, init) => reply(inputLines(init).map((l, i) => (i === 0 ? '[T] Chapter 300: Idle Anyway' : okLine(l))).join('\n'));
+  const t = new GeminiTranslator({ apiKey: 'k', models: ['m'], targetLang: 'English', targetCode: 'en', limiter: new RateLimiter(1000), thinking: '' });
+  const r = await t.translateChunk({ paragraphs: ['302.第300章 三百零二章：闲着也是闲着', '他走进了房间，看见了她站在窗前。'], glossary: [] });
+  assert.equal(r.paragraphs[0], 'Chapter 300: Idle Anyway');
+  assert.equal(r.kept.size, 0);
+});
+
+test('date/author lines are recognised', () => {
+  assert.ok(isMetaLine('2019-07-20 作者： 匣中藏剑'));
+  assert.ok(isMetaLine('作者：匣中藏剑'));
+  assert.ok(!isMetaLine('302.第300章 三百零二章：闲着也是闲着'));
+  assert.ok(!isMetaLine('他说：“作者是谁？”'));
+});
+
+test('Resume fixes chapters titled with the date/author line, and the final check translates Chinese titles', async () => {
+  let calls = 0;
+  globalThis.fetch = async (url, init) => { calls++; return reply(inputLines(init).map(okLine).join('\n')); };
+  const id = await makeJob(2);
+  const chs = await listChapters(id);
+  // Chapter 1: title is the author line, real heading is the first paragraph.
+  chs[0].title = '2019-07-20 作者： 匣中藏剑';
+  chs[0].paragraphs = ['302.第300章 三百零二章：闲着也是闲着', '2019-07-20 作者： 匣中藏剑', ...chs[0].paragraphs];
+  chs[0].status = 'translated'; chs[0].tTitle = '2019-07-20 Author: Xiazhong Cangjian';
+  chs[0].tParagraphs = ['Chapter 300: Idle Anyway', '2019-07-20 Author: X', ...chs[0].paragraphs.slice(2).map(() => 'EN:ok')];
+  // Chapter 2: translated, but the title was left in Chinese.
+  chs[1].title = '303.第301章 三百零三章：猜测的乐趣';
+  chs[1].status = 'translated'; chs[1].tTitle = chs[1].title; chs[1].tParagraphs = chs[1].paragraphs.map(() => 'EN:ok');
+  await putChapters(chs);
+  await new JobRunner(id).start(settings);
+  const [a, b] = await listChapters(id);
+  assert.equal(a.title, '302.第300章 三百零二章：闲着也是闲着');
+  assert.equal(a.tTitle, 'Chapter 300: Idle Anyway');
+  assert.equal(a.paragraphs.length, a.tParagraphs.length);
+  assert.ok(!a.paragraphs.some((p) => p.includes('作者')));
+  assert.equal(b.tTitle, 'EN:translated line');
+  assert.equal(calls, 1, 'one request for the leftover title');
+  assert.equal((await getJob(id)).status, 'done');
 });

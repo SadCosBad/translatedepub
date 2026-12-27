@@ -55,6 +55,16 @@ While it runs:
 - **Include chapters not translated yet**: keeps them in the original language.
 - **Chapter range**: e.g. 1–200 for a smaller file.
 
+## Continue a book later
+Each book in **My books** keeps a link to the page it was made from. If you made chapters 1–300 and now want 301–500:
+1. Click **Add more chapters** next to the book. Chapterbound reads the site's chapter list again, marks what you already have and suggests the range that comes next.
+2. Adjust **From / to** if you like and click **Add & start**. The new chapters use the same name, glossary, language and settings. Finished chapters aren't downloaded or translated again.
+3. Under **Make EPUB**, choose the newest part (301–500), an earlier part, or the whole book (1–500) in one file.
+
+If the chapter list has moved, change **Chapter list page**, or paste the new links. Books made with **Start from this chapter** continue from the last chapter's "next" link instead. **Just this page** books can't be continued.
+
+To update Chapterbound without losing your books, replace the files in the same folder and press the reload icon on `chrome://extensions`. Don't click **Remove**: that deletes your saved books.
+
 ## Qidian (起点中文网) and other paid sites
 - Open the book page (e.g. `https://www.qidian.com/book/1042256511/`) and choose **This is a table of contents**. The full chapter list, both free and VIP volumes, is picked up.
 - Free chapters download normally. If a site blocks direct downloads, the extension switches to **Render in background tab** by itself.
@@ -70,7 +80,9 @@ While it runs:
 ## Speed
 - **Thinking is set to minimal** by default. Translation doesn't need the model to "reason", and skipping that makes each answer come back much sooner.
 - **Bigger requests:** up to about 12,000 characters each. Free quotas count *requests*, not characters, so several short chapters are packed into one request (a typical 3,000-character Qidian chapter means about 3–4 chapters per request). Long chapters are split, and parallel workers can translate different parts of the same chapter at once.
-- **Compact answers:** Gemini replies in numbered lines (`[12] translated text`) instead of JSON. That means fewer output tokens and no quoting or escaping, and a line that goes missing is easy to spot. One or two missing lines are kept in the original language. If more are missing, that piece is retried or split. Every answer is also compared with the original: if Gemini sends sentences back unchanged instead of translating them, the piece is retried or split, and a chapter that still comes back in the original language is marked failed (not translated) so Resume tries it again. Chapters an older version saved in the original language are found and re-translated on the next Resume.
+- **Compact answers:** Gemini replies in numbered lines (`[12] translated text`) instead of JSON. That means fewer output tokens and no quoting or escaping, and a line that goes missing is easy to spot. One or two missing lines are kept in the original language. If more are missing, that piece is retried or split. Every answer is also compared with the original: a sentence counts as untranslated if Gemini sent it back unchanged, or if most of its letters are still in a writing system the target language doesn't use (for example Chinese characters left in an English translation). If many sentences in an answer are untranslated, the piece is retried or split. A chapter that comes back mostly or partly untranslated, even inside an otherwise good batch, is queued again right away; after 3 tries it is marked failed (not translated) so you can see it and Resume tries it again.
+
+**Final check.** When a run finishes, Chapterbound looks at the whole book again: failed chapters get one more round, and any chapter title or paragraph still in the original language inside an otherwise translated chapter is sent to Gemini again on its own. Whatever is still untranslated after that is listed in the log ("Final check: …") and the book shows "Done with errors" instead of "Done". When you press **Download EPUB** and something is still untranslated, it tells you which chapters and asks before building. "Posted on / author" lines such as `2019-07-20 作者： …` are removed from the text and never used as a chapter title. Chapters an older version saved in the original language are found and re-translated on the next Resume.
 - **Adaptive parallelism:** up to 4 requests at once by default (8 max). This is halved whenever Google answers "too many requests" and raised again after a run of successes. The requests-per-minute limit is always respected.
 
 Rough numbers: at 10 requests per minute and about 3 chapters per request, that's up to ~1,800 chapters per hour. In practice the daily free request cap is usually the limit, not speed. When the cap is reached, it waits for the reset (or switches to a fallback model) and carries on.
@@ -93,6 +105,7 @@ src/lib/extract.js       text / title / next-link / chapter-list detection
 src/lib/fetchpage.js     downloading (GBK/Big5 aware) and background-tab rendering
 src/lib/gemini.js        Gemini client: rate limiter, retries, model fallback, chunking, glossary
 src/lib/job.js           resumable crawl + translate pipeline, EPUB export
+src/lib/continue.js      add more chapters to a saved book
 src/lib/epub.js, zip.js  EPUB 3 writer (no external libraries)
 src/lib/db.js            IndexedDB storage
 src/lib/perms.js         per-site permission requests

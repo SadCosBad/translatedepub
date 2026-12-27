@@ -42,4 +42,9 @@ button.danger { color: #b00; border-color: #e3a0a0; }
 .book a { font-weight: 600; font-size: 15px; color: #2f3e8f; text-decoration: none; }
 code { background: #f0f0f5; padding: 0 4px; border-radius: 3px; }
 details summary { cursor: pointer; font-weight: 600; }
+.book .side { display: flex; align-items: center; gap: 12px; flex: none; margin-left: 12px; }
+.book .hint a { font-weight: normal; font-size: inherit; text-decoration: underline; }
+.book a.btn { padding: 5px 10px; border: 1px solid #aab; border-radius: 5px; background: #f7f7fb; font-size: 13px; font-weight: normal; }
+.book a.btn:hover { background: #eef; }
+.chapters .old { color: #6b6b6b; }
 .st.locked { color: #a55400; }

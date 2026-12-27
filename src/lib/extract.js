@@ -137,7 +137,13 @@ export function elementToParagraphs(el, { junkRegex } = {}) {
     .filter((s) => !(userJunk && userJunk.test(s)));
 }
 
-export function extractTitle(doc, contentEl, titleSelector) {
+// A short "posted on / by" line, e.g. "2019-07-20 作者： 匣中藏剑". Never a
+// chapter title, and not part of the story either.
+export const META_LINE = /^\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(\s|$)|^\s*(作者|author|字数|更新时间|发布时间)\s*[:：]|\s(作者|字数|更新时间)\s*[:：]/i;
+export const isMetaLine = (t) => String(t).length < 80 && META_LINE.test(String(t));
+const CHAPTER_HEADING = /第[\d零〇一二三四五六七八九十百千万两]+[章节回卷话]|chapter\s*\d+|^\d+[.:、]/i;
+
+export function extractTitle(doc, contentEl, titleSelector, paragraphs = []) {
   if (titleSelector) {
     try {
       const t = doc.querySelector(titleSelector)?.textContent?.trim();
@@ -146,13 +152,17 @@ export function extractTitle(doc, contentEl, titleSelector) {
   }
   const hs = [...doc.querySelectorAll('h1, h2, .bookname h1, .title, .chapter-title')]
     .map(cleanHeadingText)
-    .filter((t) => t && t.length < 120);
-  // A heading that looks like a chapter heading wins.
-  const chap = hs.find((t) => /第[\d零〇一二三四五六七八九十百千万两]+[章节回卷话]|chapter\s*\d+|^\d+[.:、]/i.test(t));
+    .filter((t) => t && t.length < 120 && !isMetaLine(t));
+  // A heading that looks like a chapter heading wins, then a chapter-like
+  // page title or first line of the text, then any other heading.
+  const chap = hs.find((t) => CHAPTER_HEADING.test(t));
   if (chap) return chap;
+  const docTitle = (doc.title || '').split(/\s*[_|–—-]\s*/)[0].trim();
+  if (docTitle && !isMetaLine(docTitle) && CHAPTER_HEADING.test(docTitle)) return docTitle;
+  const line = paragraphs.slice(0, 3).find((p) => p.length < 120 && CHAPTER_HEADING.test(p));
+  if (line) return line;
   if (hs[0]) return hs[0];
-  const t = (doc.title || '').split(/\s*[_|–—-]\s*/)[0].trim();
-  return t || 'Untitled';
+  return (docTitle && !isMetaLine(docTitle) ? docTitle : '') || 'Untitled';
 }
 
 const NEXT_TEXT = /^(下一章|下一頁|下一页|下一節|下一节|下章|下页|下一话|下一話|next|next\s*chapter|next\s*page|next\s*[»>→]|[»>→]+|下一章\s*[»>→]?|继续阅读)$/i;
@@ -272,10 +282,12 @@ export function detectPaywall(doc) {
 // Extract a single chapter page.
 export function extractChapter(doc, pageUrl, opts = {}) {
   const el = findContentElement(doc, opts.contentSelector);
-  const paragraphs = elementToParagraphs(el, { junkRegex: opts.junkRegex });
-  const title = extractTitle(doc, el, opts.titleSelector);
-  // Drop a leading paragraph that just repeats the title.
-  if (paragraphs.length && paragraphs[0].replace(/\s/g, '') === title.replace(/\s/g, '')) paragraphs.shift();
+  const paragraphs = elementToParagraphs(el, { junkRegex: opts.junkRegex }).filter((p) => !isMetaLine(p));
+  const title = extractTitle(doc, el, opts.titleSelector, paragraphs);
+  // Drop a leading paragraph that just repeats the title (or is the title line).
+  const key = title.replace(/\s/g, '');
+  const at = paragraphs.slice(0, 3).findIndex((p) => p.replace(/\s/g, '') === key);
+  if (at >= 0) paragraphs.splice(at, 1);
   const nexts = findNextLinks(doc, pageUrl, opts.nextSelector);
   // Only call it locked when the visible text is short (a teaser), so a stray
   // "subscribe" button on a full free chapter does not trigger it.

@@ -4,7 +4,8 @@ import { readTabDoc, fetchDoc, TabRenderer } from '../lib/fetchpage.js';
 import { extractChapter, findChapterLinks, extractBookMeta, absUrl } from '../lib/extract.js';
 import { listModels } from '../lib/gemini.js';
 import { hasAccess, requestAccess, hasAllSites, requestAllSites, removeAllSites } from '../lib/perms.js';
-import { JobRunner, jobProgress, exportEpub, resetChapters } from '../lib/job.js';
+import { planContinuation, appendChapters, extendFollow, bookParts } from '../lib/continue.js';
+import { JobRunner, jobProgress, exportEpub, resetChapters, translationReport, describeReport } from '../lib/job.js';
 
 const app = document.getElementById('app');
 const $ = (id) => document.getElementById(id);
@@ -115,6 +116,9 @@ const STATUS_LABEL = {
   error: 'Stopped (error)', 'waiting-quota': 'Waiting for daily quota',
 };
 
+const isWebUrl = (u) => { try { return /^https?:$/.test(new URL(u).protocol); } catch { return false; } };
+const canContinue = (j) => j.mode !== 'single' && isWebUrl(j.sourceUrl);
+
 async function showBooks() {
   mount('tpl-books');
   const jobs = await listJobs();
@@ -126,8 +130,11 @@ async function showBooks() {
     list.append(el('div', { class: 'card book' },
       el('div', {},
         el('a', { href: `#job=${j.id}` }, j.translatedTitle || j.title),
-        el('div', { class: 'hint' }, `${j.translatedTitle ? j.title + ' · ' : ''}${p.total} chapters · downloaded ${p.fetched + p.translated} · ${tr ? `translated ${p.translated} → ${langName(j.targetLang, j.customLang)}` : 'no translation'}`)),
-      el('div', { class: 'hint' }, await statusLabel(j))));
+        el('div', { class: 'hint' }, `${j.translatedTitle ? j.title + ' · ' : ''}${p.total} chapters · downloaded ${p.fetched + p.translated} · ${tr ? `translated ${p.translated} → ${langName(j.targetLang, j.customLang)}` : 'no translation'}`),
+        isWebUrl(j.sourceUrl) ? el('div', { class: 'hint' }, 'From ', el('a', { href: j.sourceUrl, title: j.sourceUrl, target: '_blank', rel: 'noopener noreferrer' }, new URL(j.sourceUrl).hostname.replace(/^www\./, ''))) : ''),
+      el('div', { class: 'side' },
+        el('span', { class: 'hint' }, await statusLabel(j)),
+        canContinue(j) ? el('a', { class: 'btn', href: `#more=${j.id}` }, 'Add more chapters') : '')));
   }
 }
 
@@ -317,7 +324,160 @@ async function startJob(id) {
   }
 }
 
-async function showJob(id, autoStart = false) {
+// Read the site's chapter list for a saved book. Some sites only build the
+// full list with JavaScript, so when the direct download shows nothing new the
+// page is also opened in a background tab.
+async function loadChapterList(job, url, existing) {
+  const read = ({ doc, finalUrl }) => planContinuation(existing, findChapterLinks(doc, finalUrl));
+  const fresh = (p) => p.list.length - p.nextFrom + 1;
+  let plan = null, err = null;
+  if (job.fetchMode !== 'tab') {
+    try { plan = read(await fetchDoc(url)); } catch (e) { err = e; }
+    if (plan?.matched && fresh(plan) > 0) return plan;
+  }
+  const r = new TabRenderer();
+  try {
+    const p = read(await r.render(url));
+    if (!plan || (p.matched && !plan.matched) || (!!p.matched === !!plan.matched && fresh(p) > fresh(plan))) plan = p;
+  } catch (e) {
+    err = err || e;
+  } finally { await r.close(); }
+  if (!plan) throw err;
+  return plan;
+}
+
+// The "Add more chapters" card. `onAdded` starts the job.
+function setupMore(job, id, { isBusy, onAdded, autoCheck }) {
+  if (!canContinue(job)) return;
+  $('j-more').hidden = false;
+  const busy = async () => {
+    if (!isBusy() && !(await runningElsewhere(id))) return false;
+    alert('This book is still working. Pause it or let it finish, then add chapters.');
+    return true;
+  };
+  // Runs `add` once access to `urls` is granted. The request must happen
+  // directly in the click, so nothing may be awaited before it.
+  const withAccess = (btn, urls, msg, add) => {
+    const access = requestAccess(urls);
+    btn.disabled = true;
+    access.then(async (ok) => {
+      if (!ok) { msg.textContent = 'Website access was not granted, so nothing was added.'; return; }
+      if (!(await busy())) await add();
+    }).catch((e) => { msg.textContent = `❌ ${e.message}`; }).finally(() => { btn.disabled = false; });
+  };
+
+  if (job.mode === 'follow') {
+    $('j-more-follow').hidden = false;
+    $('j-more-src').href = $('j-more-src').textContent = job.sourceUrl;
+    $('j-more-follow-add').onclick = () => {
+      const n = Math.floor(Number($('j-more-n').value));
+      const msg = $('j-more-fmsg');
+      if (!(n >= 1)) { msg.textContent = 'Enter how many chapters to add.'; return; }
+      withAccess($('j-more-follow-add'), [job.sourceUrl], msg, async () => {
+        await extendFollow(id, n);
+        msg.textContent = `Looking for up to ${n} more chapters.`;
+        await onAdded();
+      });
+    };
+    return;
+  }
+
+  $('j-more-toc').hidden = false;
+  $('j-more-url').value = job.sourceUrl;
+  const msg = $('j-more-msg');
+  let plan = null, existing = [], checkedUrl = job.sourceUrl;
+
+  const range = () => {
+    const from = Math.max(1, Math.floor(Number($('j-more-from').value)) || 1);
+    const to = Math.min(plan.list.length, Math.floor(Number($('j-more-to').value)) || plan.list.length);
+    return [from, to];
+  };
+  const summary = () => {
+    const [from, to] = range();
+    const n = plan.list.slice(from - 1, to).filter((c) => !c.inBook).length;
+    const at = existing.length + 1;
+    $('j-more-add').disabled = !n;
+    $('j-more-sum').textContent = !n ? 'No new chapters in this range.'
+      : `Adds ${n} chapter${n > 1 ? 's' : ''}` + (at === from && n === to - from + 1 ? '.' : ` as chapters ${at}–${at + n - 1} of this book.`);
+  };
+  const showPlan = () => {
+    const { list, matched, nextFrom } = plan;
+    const left = list.length - nextFrom + 1;
+    $('j-more-pick').hidden = !list.length;
+    msg.textContent = !list.length ? 'No chapter list was found on that page.'
+      : left <= 0 ? `The site lists ${list.length} chapters and this book already has the latest one.`
+      : matched ? `The site lists ${list.length} chapters. This book goes up to #${nextFrom - 1}, so ${left} more can be added.`
+      : `The site lists ${list.length} chapters, but none of the links match this book. Check the range below before adding.`;
+    if (!list.length) return;
+    $('j-more-from').value = Math.min(nextFrom, list.length);
+    $('j-more-to').value = list.length;
+    $('j-more-from').max = $('j-more-to').max = list.length;
+    // Start just before the first new chapter so it is visible right away.
+    const start = Math.max(0, nextFrom - 3);
+    const rows = list.slice(start, start + 3000).map((c, i) => el('div', { class: c.inBook ? 'old' : '' },
+      el('span', { class: 'idx' }, String(start + i + 1)), el('span', { class: 't', title: c.url }, c.title),
+      el('span', { class: 'st' }, c.inBook ? 'in this book' : 'new')));
+    if (start) rows.unshift(el('div', { class: 'hint' }, `#1–${start} not shown`));
+    if (list.length > start + 3000) rows.push(el('div', { class: 'hint' }, `…and ${list.length - start - 3000} more`));
+    $('j-more-list').replaceChildren(...rows);
+    summary();
+  };
+  const check = async (url) => {
+    $('j-more-pick').hidden = true;
+    msg.textContent = 'Reading the chapter list…';
+    $('j-more-check').disabled = true;
+    try {
+      const [fresh, chs] = await Promise.all([getJob(id), listChapters(id)]);
+      existing = chs;
+      const p = await loadChapterList(fresh || job, url, existing);
+      if (!msg.isConnected) return; // the user moved to another page
+      plan = p;
+      checkedUrl = url;
+      showPlan();
+    } catch (e) {
+      msg.textContent = `Could not read the chapter list: ${e.message}`;
+    } finally {
+      if (msg.isConnected) $('j-more-check').disabled = false;
+    }
+  };
+  $('j-more-from').oninput = $('j-more-to').oninput = summary;
+  $('j-more-reverse').onclick = () => {
+    plan = planContinuation(existing, [...plan.list].reverse(), { keepOrder: true });
+    showPlan();
+  };
+  $('j-more-check').onclick = () => {
+    const url = $('j-more-url').value.trim();
+    if (!isWebUrl(url)) { msg.textContent = 'Enter the web address of the chapter list.'; return; }
+    requestAccess([url]).then((ok) => {
+      if (ok) return check(url);
+      msg.textContent = 'Website access was not granted, so the chapter list can’t be read.';
+    }).catch((e) => { msg.textContent = `❌ ${e.message}`; });
+  };
+  const add = (btn, picked, sourceUrl) => withAccess(btn, picked.map((c) => c.url), msg, async () => {
+    const n = await appendChapters(id, picked, { sourceUrl });
+    if (!n) { msg.textContent = 'This book already has all of those chapters.'; return; }
+    $('j-more-pick').hidden = true;
+    msg.textContent = `Added ${n} chapter${n > 1 ? 's' : ''}.`;
+    await onAdded();
+  });
+  $('j-more-add').onclick = () => {
+    const [from, to] = range();
+    add($('j-more-add'), plan.list.slice(from - 1, to), checkedUrl);
+  };
+  $('j-more-paste-add').onclick = () => {
+    const picked = $('j-more-paste').value.split(/\s+/).filter(isWebUrl).map((url) => ({ url }));
+    if (!picked.length) { msg.textContent = 'Paste at least one full link (starting with http).'; return; }
+    add($('j-more-paste-add'), picked);
+  };
+  if (autoCheck) {
+    hasAccess([job.sourceUrl]).then((ok) => {
+      if (ok) check(job.sourceUrl);
+      else msg.textContent = 'Press “Check for more chapters” to allow Chapterbound to read this site.';
+    });
+  }
+}
+
+async function showJob(id, autoStart = false, more = false) {
   mount('tpl-job');
   let job = await getJob(id);
   if (!job) { app.textContent = 'Book not found.'; return; }
@@ -412,7 +572,22 @@ async function showJob(id, autoStart = false) {
       $('j-start').disabled = runner.running;
       $('j-pause').disabled = !runner.running && job.status !== 'waiting-quota';
       $('j-start').textContent = job.status === 'idle' ? 'Start' : 'Resume';
-      if (!$('j-from').value) $('j-from').value = 1;
+      // After adding chapters, offer the newest part by default.
+      const parts = bookParts(job, p.total);
+      if (!$('j-from').value) $('j-from').value = parts.at(-1)?.[0] || 1;
+      const partsKey = JSON.stringify(parts);
+      if ($('j-parts').dataset.key !== partsKey) {
+        $('j-parts').dataset.key = partsKey;
+        $('j-parts').hidden = parts.length < 2;
+        const pick = (label, a, b, auto) => el('button', { type: 'button', onclick: () => {
+          $('j-from').value = a;
+          $('j-to').value = b;
+          $('j-to').dataset.auto = auto ? '' : 'no';
+        } }, label);
+        $('j-parts').replaceChildren(
+          ...parts.map(([a, b], i) => pick(`Chapters ${a}–${b}${i && i === parts.length - 1 ? ' (newest)' : ''}`, a, b, b === p.total)),
+          pick(`Whole book (1–${p.total})`, 1, p.total, true));
+      }
       $('j-to').max = $('j-from').max = p.total;
       if (!$('j-to').value || $('j-to').dataset.auto !== 'no') $('j-to').value = p.total;
       if (!glossaryDirty) {
@@ -483,12 +658,24 @@ async function showJob(id, autoStart = false) {
     try {
       const fresh = await getJob(id);
       const range = [Number($('j-from').value) || 1, Number($('j-to').value) || Infinity];
-      const { blob, count, untranslated } = await exportEpub(fresh, {
-        bilingual: $('j-bilingual').checked, includeUntranslated: $('j-untranslated').checked, range,
-      });
+      if (fresh.targetLang && fresh.targetLang !== 'none') {
+        const rep = translationReport(fresh, await listChapters(id), { range });
+        if (rep.notTranslated.length || rep.leftover.length || rep.titles.length) {
+          const incl = $('j-untranslated').checked;
+          const msg = `Not everything is translated yet: ${describeReport(rep)}.\n\n`
+            + (rep.notTranslated.length ? (incl ? 'Untranslated chapters will be in the original language. ' : 'Untranslated chapters will be left out. ') : '')
+            + 'Press Cancel, then Resume to try them again.\n\nBuild the EPUB anyway?';
+          if (!confirm(msg)) { out.textContent = `Not built: ${describeReport(rep)}. Press Resume to translate the rest.`; return; }
+        }
+      }
+      // A part of the book gets its range in the title and file name, so the
+      // parts can be told apart in an e-reader.
       const { progress: tot } = await jobProgress(id);
-      const partial = range[0] > 1 || range[1] < tot.total;
-      const name = sanitizeFilename(fresh.translatedTitle || fresh.title) + (partial ? ` (${range[0]}-${Math.min(range[1], tot.total)})` : '') + '.epub';
+      const suffix = range[0] > 1 || range[1] < tot.total ? ` (${range[0]}-${Math.min(range[1], tot.total)})` : '';
+      const { blob, count, untranslated } = await exportEpub(fresh, {
+        bilingual: $('j-bilingual').checked, includeUntranslated: $('j-untranslated').checked, range, titleSuffix: suffix,
+      });
+      const name = sanitizeFilename(fresh.translatedTitle || fresh.title) + suffix + '.epub';
       const url = URL.createObjectURL(blob);
       // Some systems reject non-ASCII file names: fall back to simpler names.
       const ascii = name.replace(/[^\x20-\x7E]+/g, '').replace(/\s+/g, ' ').replace(/^[\s.]+/, '').trim();
@@ -512,7 +699,19 @@ async function showJob(id, autoStart = false) {
     }
   };
 
+  setupMore(job, id, {
+    isBusy: () => runner.running,
+    autoCheck: more,
+    onAdded: async () => {
+      $('j-from').value = ''; // pick the new part for the EPUB
+      $('j-to').dataset.auto = '';
+      await render();
+      await startJob(id);
+      render();
+    },
+  });
   await render();
+  if (more) $('j-more').scrollIntoView({ block: 'start' });
   if (autoStart) await startJob(id);
 }
 
@@ -529,6 +728,12 @@ async function route() {
     return showNew(tabId, mode, tabUrl);
   }
   if (hash === 'settings') return showSettings();
+  if (hash.startsWith('more=')) {
+    const id = hash.slice(5);
+    // A reload should show the book, not check the site again.
+    history.replaceState(null, '', location.pathname + `#job=${id}`);
+    return showJob(id, false, true);
+  }
   if (hash.startsWith('job=')) return showJob(hash.slice(4));
   return showBooks();
 }

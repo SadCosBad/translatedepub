@@ -168,8 +168,41 @@
       </div>
       <p class="hint">Keep this tab open while it works. You can close it any time; progress is saved and you can resume later.</p>
     </div>
+    <div class="card" id="j-more" hidden>
+      <h3>Add more chapters</h3>
+      <p class="hint">New chapters are added to this book and use the same name, glossary and settings. What you already have is not downloaded or translated again.</p>
+      <div id="j-more-toc" hidden>
+        <label>Chapter list page <input id="j-more-url" type="url"></label>
+        <button id="j-more-check" type="button">Check for more chapters</button>
+        <p class="hint" id="j-more-msg" role="status"></p>
+        <div id="j-more-pick" hidden>
+          <div class="row">
+            <label class="inline">From # <input type="number" id="j-more-from" min="1" class="num"></label>
+            <label class="inline">to # <input type="number" id="j-more-to" min="1" class="num"></label>
+            <button id="j-more-reverse" type="button">Reverse order</button>
+            <button id="j-more-add" type="button" class="primary">Add &amp; start</button>
+          </div>
+          <p class="hint" id="j-more-sum" role="status"></p>
+          <div id="j-more-list" class="chapters" tabindex="0" aria-label="Chapters on the site"></div>
+        </div>
+        <details>
+          <summary>New chapters not found? Paste their links instead</summary>
+          <textarea id="j-more-paste" rows="5" placeholder="One URL per line, in reading order" aria-label="Chapter links"></textarea>
+          <button id="j-more-paste-add" type="button">Add these &amp; start</button>
+        </details>
+      </div>
+      <div id="j-more-follow" hidden>
+        <p class="hint">Started from <a id="j-more-src" target="_blank" rel="noopener noreferrer"></a></p>
+        <div class="row">
+          <label class="inline">Add up to <input type="number" id="j-more-n" min="1" value="200" class="num"> more chapters</label>
+          <button id="j-more-follow-add" type="button" class="primary">Continue from the last chapter</button>
+        </div>
+        <p class="hint" id="j-more-fmsg" role="status"></p>
+      </div>
+    </div>
     <div class="card">
       <h3>Make EPUB</h3>
+      <div class="row" id="j-parts" hidden></div>
       <div class="row">
         <label class="check"><input type="checkbox" id="j-bilingual"> Bilingual (original + translation)</label>
         <label class="check"><input type="checkbox" id="j-untranslated" checked> Include chapters not translated yet</label>
