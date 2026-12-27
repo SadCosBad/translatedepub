@@ -52,6 +52,7 @@ export class JobRunner extends EventTarget {
   }
 
   log(msg, level = 'info') {
+    if (/high demand|overloaded|Rate limited|UNAVAILABLE|HTTP 5\d\d/i.test(msg)) this.busyCount = (this.busyCount || 0) + 1;
     const entry = { t: Date.now(), msg, level };
     this.logs.push(entry);
     if (this.logs.length > 500) this.logs.shift();
@@ -251,6 +252,55 @@ export class JobRunner extends EventTarget {
     }
   }
 
+  // At the very end: for every chapter that is still failed or partly
+  // untranslated, work out the most likely reason and what to do about it.
+  // Saved on the chapter (shown when hovering it in the list) and logged.
+  async diagnose() {
+    const scripts = this.translator?.scripts;
+    const median = this.medianLength(null);
+    const texts = new Map();
+    for (const c of this.chapters) if (c.paragraphs?.length && !c.skip) {
+      const k = c.paragraphs.join('\n');
+      texts.set(k, [...(texts.get(k) || []), c.index + 1]);
+    }
+    const byCause = new Map();
+    for (const ch of this.chapters) {
+      if (ch.skip || ch.status === 'locked') continue;
+      const left = ch.status === 'translated' && ch.tParagraphs
+        ? ch.paragraphs.filter((p, k) => lineUntranslated(p, ch.tParagraphs[k], scripts)) : [];
+      if (ch.status === 'translated' && !left.length) { if (ch.diagnosis) { ch.diagnosis = ''; await putChapter(ch); } continue; }
+      const len = (ch.paragraphs || []).join('').length;
+      const twins = ch.paragraphs?.length ? (texts.get(ch.paragraphs.join('\n')) || []).filter((n) => n !== ch.index + 1) : [];
+      const err = ch.error || '';
+      let cause, advice;
+      if (/^Download failed/.test(err) || !ch.paragraphs?.length) {
+        cause = 'download'; advice = 'The page could not be downloaded. Check that it opens in this browser, then Retry failed chapters.';
+      } else if (twins.length) {
+        cause = 'duplicate'; advice = `Same saved text as chapter ${twins.slice(0, 3).join(', ')}, so probably not the real chapter. Retry failed chapters downloads it again.`;
+      } else if (len < 300 || (median && len < median * 0.25)) {
+        cause = 'short'; advice = `Very short (${len} characters), probably an author's note or announcement. Safe to leave out or keep as is.`;
+      } else if (/original text|untranslated/.test(err) || left.length) {
+        const sample = (left[0] || ch.paragraphs.find((p) => p.length > 8) || '').slice(0, 40);
+        cause = 'refused'; advice = `Gemini kept sending the text back untranslated${sample ? ` (e.g. "${sample}…")` : ''}. Check the chapter on the site; if it looks normal, try another model in Settings.`;
+      } else if (/^Skipped/.test(err) || /high demand|overloaded|server|5\d\d/i.test(err)) {
+        cause = 'busy';
+        advice = (this.busyCount || 0) >= 5
+          ? 'Gemini was overloaded ("high demand") during this run. Press Resume later, or pick another model in Settings.'
+          : 'Gemini kept failing on this piece. Press Resume to try again.';
+      } else {
+        cause = 'other'; advice = err || 'Not translated.';
+      }
+      ch.diagnosis = advice;
+      await putChapter(ch);
+      if (!byCause.has(cause)) byCause.set(cause, { advice, chapters: [] });
+      byCause.get(cause).chapters.push(ch.index + 1);
+    }
+    for (const { advice, chapters } of byCause.values()) {
+      const list = chapters.length > 12 ? `${chapters.slice(0, 12).join(', ')} and ${chapters.length - 12} more` : chapters.join(', ');
+      this.log(`Diagnosis, chapter${chapters.length > 1 ? 's' : ''} ${list}: ${advice}`, 'warn');
+    }
+  }
+
   // Typical chapter length (characters) of the other downloaded chapters.
   medianLength(except) {
     const lens = this.chapters.filter((c) => c !== except && c.paragraphs?.length && !c.skip)
@@ -288,6 +338,7 @@ export class JobRunner extends EventTarget {
       if (this.abort.signal.aborted) throw new DOMException('Aborted', 'AbortError');
     }
     await this.patchLeftovers();
+    await this.diagnose();
   }
 
   async patchLeftovers() {
@@ -615,9 +666,23 @@ export class JobRunner extends EventTarget {
       this.smallSince = 0;
       for (const sg of unit.segs) this.claimed.add(sg.key);
       this.active++;
+      // Hard limit per request group: if Gemini keeps failing on one piece,
+      // skip it (marked failed, retried and diagnosed at the end) instead of
+      // holding up the rest of the book.
+      const limitMs = (Number(this.settings.unitTimeoutMin) || 5) * 60000;
+      const timer = new AbortController();
+      const t = setTimeout(() => timer.abort(), limitMs);
       try {
-        await this.translateUnit(unit);
+        await this.translateUnit(unit, AbortSignal.any([signal, timer.signal]));
       } catch (e) {
+        if (e.name === 'AbortError' && !signal.aborted && timer.signal.aborted) {
+          for (const { ch } of unit.segs) {
+            Object.assign(ch, { status: 'error', tParts: null, chunks: null, error: `Skipped: still not translated after ${Math.round(limitMs / 60000)} minutes. It will be tried again at the end.` });
+            await putChapter(ch);
+            this.log(`Chapter ${ch.index + 1}: ${ch.error}`, 'warn');
+          }
+          continue;
+        }
         if (e.name === 'AbortError') throw e;
         if (e instanceof GeminiError && FATAL_KINDS.includes(e.kind)) {
           this.abort.abort(); // stop the other loops too
@@ -629,6 +694,7 @@ export class JobRunner extends EventTarget {
           this.log(`Chapter ${ch.index + 1}: ${ch.error}`, 'error');
         }
       } finally {
+        clearTimeout(t);
         this.active--;
         for (const sg of unit.segs) this.claimed.delete(sg.key);
         this.emit();
@@ -748,7 +814,7 @@ export class JobRunner extends EventTarget {
 // saved text is probably not the real chapter (a half-loaded page, a notice
 // or scrambled text), so download it again instead of re-sending it.
 export function retryPatch(ch) {
-  const redownload = !ch.paragraphs?.length || /original text/.test(ch.error || '');
+  const redownload = !ch.paragraphs?.length || /original text|Same text/.test(ch.error || '') || /Same saved text/.test(ch.diagnosis || '');
   return redownload
     ? { status: 'pending', error: '', paragraphs: null, tParts: null, chunks: null, tParagraphs: null, tTitle: null, untranslatedTries: 0 }
     : { status: 'fetched', error: '', tParts: null, chunks: null, untranslatedTries: 0 };
