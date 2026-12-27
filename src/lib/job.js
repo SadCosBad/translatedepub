@@ -3,7 +3,7 @@
 import { getJob, putJob, listChapters, putChapter, putChapters, deleteChapter } from './db.js';
 import { fetchDoc, TabRenderer } from './fetchpage.js';
 import { extractChapter, isContinuation, isMetaLine } from './extract.js';
-import { GeminiTranslator, RateLimiter, GeminiError, FATAL_KINDS, chunkParagraphs, countEchoed, lineUntranslated, targetScripts, mergeGlossary, msUntilPacificMidnight } from './gemini.js';
+import { GeminiTranslator, RateLimiter, GeminiError, FATAL_KINDS, chunkParagraphs, countEchoed, lineUntranslated, targetScripts, mergeGlossary, cleanTitle, fixTitleNumber, isMessyTitle, hasResidue, msUntilPacificMidnight } from './gemini.js';
 import { buildEpub } from './epub.js';
 import { langName, langCode, sleep, getSettings } from './util.js';
 
@@ -11,6 +11,8 @@ const getSettingsSafe = () => (globalThis.chrome?.storage || globalThis.browser?
 import { hasAccess } from './perms.js';
 
 const MAX_PAGES_PER_CHAPTER = 30;
+// Long lists of short lines are where Gemini skips or repeats lines most.
+const MAX_LINES_PER_REQUEST = 200;
 
 export class JobRunner extends EventTarget {
   constructor(jobId) {
@@ -290,20 +292,26 @@ export class JobRunner extends EventTarget {
 
   async patchLeftovers() {
     const scripts = this.translator.scripts;
-    const items = [];
+    const items = [], touched = [];
     for (const ch of this.chapters) {
       if (ch.skip || ch.status !== 'translated' || !ch.tParagraphs) continue;
-      ch.paragraphs.forEach((p, k) => { if (lineUntranslated(p, ch.tParagraphs[k], scripts)) items.push({ ch, k }); });
-      if (ch.title && lineUntranslated(ch.title, ch.tTitle || ch.title, scripts)) items.push({ ch, k: 'title' });
+      // Single leftover words ("his mother's 遗物") get one try, ever.
+      const residue = (src, out) => !ch.residueTried && hasResidue(src, out, scripts);
+      const before = items.length;
+      ch.paragraphs.forEach((p, k) => { if (lineUntranslated(p, ch.tParagraphs[k], scripts) || residue(p, ch.tParagraphs[k])) items.push({ ch, k }); });
+      if (ch.title && (lineUntranslated(ch.title, ch.tTitle || ch.title, scripts) || residue(ch.title, ch.tTitle)
+        || (!ch.titleTried && isMessyTitle(ch.title, ch.tTitle)))) items.push({ ch, k: 'title' });
+      if (items.length > before) touched.push(ch);
     }
     if (!items.length) return;
-    this.log(`Final check: ${items.length} title(s)/paragraph(s) are still in the original language; translating them again`);
-    const budget = Number(this.settings.chunkChars) || 12000;
+    this.log(`Final check: ${items.length} title(s)/paragraph(s) are untranslated or need tidying; translating them again`);
+    const budget = Number(this.settings.chunkChars) || 8000;
+    const textOf = ({ ch, k }) => (k === 'title' ? cleanTitle(ch.title) : ch.paragraphs[k]);
     const groups = [];
     let cur = [], len = 0;
     for (const it of items) {
-      const n = (it.k === 'title' ? it.ch.title : it.ch.paragraphs[it.k]).length;
-      if (cur.length && (len + n > budget || cur.length >= 200)) { groups.push(cur); cur = []; len = 0; }
+      const n = textOf(it).length;
+      if (cur.length && (len + n > budget || cur.length >= MAX_LINES_PER_REQUEST)) { groups.push(cur); cur = []; len = 0; }
       cur.push(it); len += n;
     }
     if (cur.length) groups.push(cur);
@@ -312,24 +320,26 @@ export class JobRunner extends EventTarget {
       let r;
       try {
         r = await this.translator.translateChunk({
-          paragraphs: group.map(({ ch, k }) => (k === 'title' ? ch.title : ch.paragraphs[k])), glossary: this.job.glossary || [],
+          paragraphs: group.map(textOf),
+          titleLines: new Set(group.flatMap(({ k }, j) => (k === 'title' ? [j] : []))),
+          glossary: this.job.glossary || [],
+          about: this.aboutBook(),
         }, this.abort.signal, (st) => this.setStatus(`Final check${groups.length > 1 ? ` (${g + 1}/${groups.length})` : ''}: ${st}`));
       } catch (e) {
         if (e.name === 'AbortError' || (e instanceof GeminiError && FATAL_KINDS.includes(e.kind))) throw e;
         this.log(`Final check: could not translate ${group.length} leftover paragraph(s): ${e.message}`, 'warn');
         continue;
       }
-      const touched = new Set();
       group.forEach(({ ch, k }, j) => {
         if (r.kept.has(j) || !r.paragraphs[j]) return;
-        if (k === 'title') ch.tTitle = r.paragraphs[j];
+        if (k === 'title') ch.tTitle = fixTitleNumber(ch.title, r.paragraphs[j]);
         else ch.tParagraphs[k] = r.paragraphs[j];
-        touched.add(ch);
         fixed++;
       });
-      for (const ch of touched) await putChapter(ch);
+      for (const ch of new Set(group.map((it) => it.ch))) await putChapter(ch);
       this.emit();
     }
+    for (const ch of touched) { ch.residueTried = true; ch.titleTried = true; await putChapter(ch); }
     this.log(`Final check: translated ${fixed} of ${items.length} leftover title(s)/paragraph(s)`);
   }
 
@@ -543,7 +553,7 @@ export class JobRunner extends EventTarget {
   // resuming works even if the chunk size setting changes later.
   planChunks(ch) {
     if (ch.chunks) { ch.tParts = ch.tParts || []; return; }
-    const plan = chunkParagraphs(ch.paragraphs, Number(this.settings.chunkChars) || 12000);
+    const plan = chunkParagraphs(ch.paragraphs, Number(this.settings.chunkChars) || 8000, MAX_LINES_PER_REQUEST);
     let start = 0;
     ch.chunks = plan.map((c) => { const r = [start, start + c.length]; start += c.length; return r; });
     ch.tParts = [];
@@ -554,9 +564,9 @@ export class JobRunner extends EventTarget {
   // are batched together into one request (free quotas count requests, not
   // characters), up to the "characters per request" budget.
   nextUnit() {
-    const budget = Number(this.settings.chunkChars) || 12000;
+    const budget = Number(this.settings.chunkChars) || 8000;
     const segs = [];
-    let chars = 0;
+    let chars = 0, lines = 0;
     for (const ch of this.chapters) {
       if (ch.status !== 'fetched' || ch.skip) continue;
       this.planChunks(ch);
@@ -569,10 +579,12 @@ export class JobRunner extends EventTarget {
         if (!segs.length) {
           segs.push({ ch, i, key });
           chars = size;
+          lines = b - a + 1;
           if (!whole) return { segs, chars, full: true };
-        } else if (whole && chars + size <= budget && segs.length < 12) {
+        } else if (whole && chars + size <= budget && lines + b - a + 1 <= MAX_LINES_PER_REQUEST && segs.length < 12) {
           segs.push({ ch, i, key });
           chars += size;
+          lines += b - a + 1;
         } else {
           return { segs, chars, full: true };
         }
@@ -596,7 +608,7 @@ export class JobRunner extends EventTarget {
       }
       // While chapters are still downloading, wait a little (max 30 s) for
       // more short chapters so they can share one request.
-      if (!unit.full && !this.crawlDone && unit.chars < (Number(this.settings.chunkChars) || 12000) * 0.6) {
+      if (!unit.full && !this.crawlDone && unit.chars < (Number(this.settings.chunkChars) || 8000) * 0.6) {
         this.smallSince = this.smallSince || Date.now();
         if (Date.now() - this.smallSince < 30000) { await this.waitForWork(30000 - (Date.now() - this.smallSince), signal); continue; }
       }
@@ -625,7 +637,26 @@ export class JobRunner extends EventTarget {
     }
   }
 
-  async translateUnit({ segs }) {
+  // Background sent with every request, so names, pronouns and tone fit.
+  aboutBook() {
+    const { title, translatedTitle, description } = this.job;
+    const name = [title, translatedTitle].filter((t, i, a) => t && a.indexOf(t) === i).join(' / ');
+    return [name, (description || '').replace(/\s+/g, ' ').slice(0, 400)].filter(Boolean).join('\n');
+  }
+
+  // The few paragraphs just before a chunk. Chapters are translated in
+  // parallel, so the previous one may not be translated yet; its original
+  // text is always there and tells Gemini the same things.
+  leadIn(ch, start) {
+    const prev = start > 0 ? ch : this.chapters[ch.index - 1];
+    if (!prev?.paragraphs?.length) return [];
+    const done = start === 0 && prev.status === 'translated' && prev.tParagraphs?.length;
+    const src = done ? prev.tParagraphs : prev.paragraphs;
+    const end = start > 0 ? start : src.length;
+    return src.slice(Math.max(0, end - 4), end).map((p) => p.slice(-300));
+  }
+
+  async translateUnit({ segs }, signal = this.abort.signal) {
     const first = segs[0];
     const label = segs.length > 1
       ? `Chapters ${first.ch.index + 1}–${segs[segs.length - 1].ch.index + 1}`
@@ -636,10 +667,12 @@ export class JobRunner extends EventTarget {
       const { ch, i } = first;
       const [a, b] = ch.chunks[i];
       const r = await this.translator.translateChunk({
-        title: i === 0 ? ch.title : undefined,
+        title: i === 0 ? cleanTitle(ch.title) : undefined,
         paragraphs: ch.paragraphs.slice(a, b),
         glossary: this.job.glossary || [],
-      }, this.abort.signal, onStatus);
+        about: this.aboutBook(),
+        context: this.leadIn(ch, a),
+      }, signal, onStatus);
       results.push({ seg: first, title: r.title, paragraphs: r.paragraphs, aligned: r.aligned, kept: r.kept.size });
       this.addTerms(r.newTerms);
     } else {
@@ -648,10 +681,16 @@ export class JobRunner extends EventTarget {
       const lines = [];
       const spans = segs.map(({ ch }) => {
         const start = lines.length;
-        lines.push(ch.title || `Chapter ${ch.index + 1}`, ...ch.paragraphs);
+        lines.push(cleanTitle(ch.title) || `Chapter ${ch.index + 1}`, ...ch.paragraphs);
         return [start, lines.length];
       });
-      const r = await this.translator.translateChunk({ paragraphs: lines, glossary: this.job.glossary || [] }, this.abort.signal, onStatus);
+      const r = await this.translator.translateChunk({
+        paragraphs: lines,
+        titleLines: new Set(spans.map(([a]) => a)),
+        glossary: this.job.glossary || [],
+        about: this.aboutBook(),
+        context: this.leadIn(first.ch, 0),
+      }, signal, onStatus);
       segs.forEach((seg, k) => {
         const [a, b] = spans[k];
         const part = r.paragraphs.slice(a, b);
@@ -666,7 +705,7 @@ export class JobRunner extends EventTarget {
     for (const { seg: { ch, i }, title, paragraphs, aligned, kept } of results) {
       if (ch.status !== 'fetched') continue; // chapter failed meanwhile
       ch.tParts[i] = { paragraphs, aligned, kept };
-      if (i === 0 && title) ch.tTitle = title;
+      if (i === 0 && title) ch.tTitle = fixTitleNumber(ch.title, title);
       if (ch.chunks.every((_, k) => ch.tParts[k])) {
         const tParagraphs = ch.tParts.flatMap((p) => p.paragraphs);
         const kept = ch.tParts.reduce((n, p) => n + (p.kept || 0), 0);
@@ -764,7 +803,7 @@ export async function jobProgress(jobId) {
       else charsLeft += (c.paragraphs || []).join('').length;
     }
   }
-  p.chunksLeft = Math.ceil(charsLeft / ((await getSettingsSafe()).chunkChars || 12000));
+  p.chunksLeft = Math.ceil(charsLeft / ((await getSettingsSafe()).chunkChars || 8000));
   return { progress: p, chapters: chs };
 }
 

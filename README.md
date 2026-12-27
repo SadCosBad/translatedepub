@@ -30,7 +30,7 @@ Model: the default is `gemini-3.5-flash-lite`, which has the largest free quota 
 
 Google no longer publishes fixed free-tier numbers. They depend on the model and your account. Check yours at <https://aistudio.google.com/rate-limit> and set **Requests per minute** a little below it. The default is 10. If Google still answers "too many requests", the extension waits the time Google asks for and retries.
 
-> Privacy: on the free tier Google may use what you send to improve its products. Only the chapter text and your glossary go to Gemini. Your key is stored only in your browser.
+> Privacy: on the free tier Google may use what you send to improve its products. Only the chapter text, your glossary and the book's title and description go to Gemini. Your key is stored only in your browser.
 
 ## Make a book
 Open the novel's page, click the toolbar icon, and choose:
@@ -79,20 +79,32 @@ To update Chapterbound without losing your books, replace the files in the same 
 
 ## Speed
 - **Thinking is set to minimal** by default. Translation doesn't need the model to "reason", and skipping that makes each answer come back much sooner.
-- **Bigger requests:** up to about 12,000 characters each. Free quotas count *requests*, not characters, so several short chapters are packed into one request (a typical 3,000-character Qidian chapter means about 3–4 chapters per request). Long chapters are split, and parallel workers can translate different parts of the same chapter at once.
-- **Compact answers:** Gemini replies in numbered lines (`[12] translated text`) instead of JSON. That means fewer output tokens and no quoting or escaping, and a line that goes missing is easy to spot. One or two missing lines are kept in the original language. If more are missing, that piece is retried or split. Every answer is also compared with the original: a sentence counts as untranslated if Gemini sent it back unchanged, or if most of its letters are still in a writing system the target language doesn't use (for example Chinese characters left in an English translation). If many sentences in an answer are untranslated, the piece is retried once and then split once; after that the untranslated sentences are kept in the original language for the final check instead of splitting further, so text Gemini refuses to translate can't eat your quota. The log shows the start of one such sentence so you can see what it was. A chapter that comes back mostly untranslated, even inside an otherwise good batch, is queued again right away; after 2 tries it is marked failed (not translated) so you can see it and Resume tries it again.
+- **Batched requests:** up to about 8,000 characters or 200 lines each. Free quotas count *requests*, not characters, so several short chapters share one request. Much longer requests are where Gemini tends to skip or repeat lines. Long chapters are split, and parallel workers can translate different parts of the same chapter at once.
+- **Compact answers:** Gemini replies in numbered lines (`[12] translated text`) instead of JSON. That means fewer output tokens, no escaping, and an incomplete answer is still usable line by line.
+- **Only what failed is asked for again.** Every line of an answer is compared with the original. It counts as untranslated if Gemini sent it back unchanged, or if most of its letters are still in a writing system the target language doesn't use. Good lines are kept. Missing or untranslated ones are asked for again with a different request: first with a reminder and a little more thinking, then in two halves on a fallback model. Text Gemini never translates costs 4 requests, stays in the original language and is quoted in the log. If Gemini merges lines so that its answer no longer lines up with the original, the answer is thrown away. When a model answers "high demand" twice, that one request goes to a fallback model.
+
+## What Gemini is asked
+The request (`systemPrompt` and `buildUserText` in `src/lib/gemini.js`) has these parts:
+- **Fixed instructions:** role with source and target language, style guide, rules, output format, and a short worked example (Chinese to English only). Your **Extra instructions** from Settings are added at the end.
+- **Glossary:** the names and terms that occur in this text.
+- **About the book:** its title and description.
+- **Previous context:** the few paragraphs just before this text, marked as not to be translated.
+- **The text**, one tagged line per paragraph, with chapter titles marked as titles.
+- **The request itself, last.** Google recommends putting the instruction after long data.
+
+Temperature isn't set, because Google advises leaving it at the default for Gemini 3 models. Titles with several numbers, such as `483.第479章 四百八十一章：…`, are reduced to the site's chapter number before translation, and the number is checked afterwards.
 
 **Final check.** When a run finishes, Chapterbound looks at the whole book again: failed chapters get one more round, and any chapter title or paragraph still in the original language inside an otherwise translated chapter is sent to Gemini again on its own. Whatever is still untranslated after that is listed in the log ("Final check: …") and the book shows "Done with errors" instead of "Done". When you press **Download EPUB** and something is still untranslated, it tells you which chapters and asks before building. "Posted on / author" lines such as `2019-07-20 作者： …` are removed from the text and never used as a chapter title. Chapters an older version saved in the original language are found and re-translated on the next Resume. A very short chapter (such as an author's note) no longer switches the book to background-tab mode unless the rendered page really has more text, and if three or more chapters were saved in tab mode with exactly the same text (the wrong part of the page), Resume downloads them again and goes back to direct download.
 - **Adaptive parallelism:** up to 4 requests at once by default (8 max). This is halved whenever Google answers "too many requests" and raised again after a run of successes. The requests-per-minute limit is always respected.
 
-Rough numbers: at 10 requests per minute and about 3 chapters per request, that's up to ~1,800 chapters per hour. In practice the daily free request cap is usually the limit, not speed. When the cap is reached, it waits for the reset (or switches to a fallback model) and carries on.
+Rough numbers: at 10 requests per minute and about 2–3 chapters per request, that's up to ~1,200 chapters per hour. In practice the daily free request cap is usually the limit, not speed. When the cap is reached, it waits for the reset (or switches to a fallback model) and carries on.
 
 ## Security & privacy
 - **Per-site access by default.** At install, the only website access Chapterbound gets is Google's Gemini API. The first time you make a book from a site, it asks once for that site and its subdomains (e.g. `*.qidian.com`). If you'd rather not be asked, click **Allow on all sites** on that screen or in **Settings → Website access**. You can revoke either at any time. It does not use the `tabs` permission, so it can't see your browsing history.
 - **Page content is treated as untrusted.** Pages are parsed with `DOMParser`, so their scripts never run and nothing is loaded. Only plain text is kept. All text, including Gemini's output, is XML-escaped before it goes into the EPUB, and no HTML from the site is copied in. Links other than http(s) (`javascript:`, `data:`) are ignored. Pages over 15 MB or non-HTML responses are refused.
 - **No remote code.** The extension has no third-party libraries, no `eval`, no content scripts and no web-accessible resources. It also uses a strict CSP: `script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`.
 - **Your API key** is stored in `storage.local` on this device (it isn't synced) and is only sent to `generativelanguage.googleapis.com` in the `x-goog-api-key` header, never in a URL or the log.
-- **What leaves your computer:** chapter text and glossary terms go to Google Gemini for translation. Page addresses are never sent. Chapter pages are downloaded with your normal cookies for that site, which is what lets subscribed VIP chapters work. On Gemini's free tier, Google may use submitted text to improve its products.
+- **What leaves your computer:** chapter text, glossary terms and the book's title and description go to Google Gemini for translation. Page addresses are never sent. Chapter pages are downloaded with your normal cookies for that site, which is what lets subscribed VIP chapters work. On Gemini's free tier, Google may use submitted text to improve its products.
 - **Prompt injection:** a page could contain text aimed at the AI. Gemini's answer is only ever used as plain text, so the worst case is a wrong translation, not code running.
 
 ## Files
@@ -103,7 +115,7 @@ src/popup/               toolbar popup
 src/manager/             main app page (new book, progress, settings)
 src/lib/extract.js       text / title / next-link / chapter-list detection
 src/lib/fetchpage.js     downloading (GBK/Big5 aware) and background-tab rendering
-src/lib/gemini.js        Gemini client: rate limiter, retries, model fallback, chunking, glossary
+src/lib/gemini.js        Gemini client: prompt, rate limiter, retries, model fallback, chunking, glossary
 src/lib/job.js           resumable crawl + translate pipeline, EPUB export
 src/lib/continue.js      add more chapters to a saved book
 src/lib/epub.js, zip.js  EPUB 3 writer (no external libraries)

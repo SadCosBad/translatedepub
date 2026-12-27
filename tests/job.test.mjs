@@ -21,11 +21,16 @@ function fakeGemini({ delay = 30, fail } = {}) {
     await new Promise((r) => setTimeout(r, delay));
     if (fail) return new Response(JSON.stringify(fail.body), { status: fail.status });
     const body = JSON.parse(init.body);
-    const text = body.contents[0].parts[0].text.split('\n').slice(1)
-      .filter((l) => /^\[(T|\d+)\] /.test(l)).map((l) => l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line')).join('\n');
+    const text = inputLines(init).map((l) => l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line')).join('\n');
     return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), { status: 200 });
   };
   return () => calls;
+}
+
+// The lines of a request (<p n="3">…</p>) as numbered lines ("[3] …").
+function inputLines(init) {
+  const text = JSON.parse(init.body).contents[0].parts[0].text.split('<source_text>')[1].split('</source_text>')[0];
+  return [...text.matchAll(/^<(?:p|title) n="(\d+)">(.*)<\/(?:p|title)>$/gm)].map((m) => `[${m[1]}] ${m[2]}`);
 }
 
 let n = 0;
@@ -115,8 +120,7 @@ function echoingGemini(echoCalls) {
     calls++;
     const body = JSON.parse(init.body);
     const echo = calls <= echoCalls;
-    const text = body.contents[0].parts[0].text.split('\n').slice(1)
-      .filter((l) => /^\[(T|\d+)\] /.test(l)).map((l) => (echo ? l : l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line'))).join('\n');
+    const text = inputLines(init).map((l) => (echo ? l : l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line'))).join('\n');
     return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), { status: 200 });
   };
   return () => calls;
@@ -174,7 +178,7 @@ test('one chapter left untranslated inside an otherwise good batch is queued aga
   const seen = new Set();
   globalThis.fetch = async (url, init) => {
     calls++;
-    const lines = JSON.parse(init.body).contents[0].parts[0].text.split('\n').slice(1).filter((l) => /^\[(T|\d+)\] /.test(l));
+    const lines = inputLines(init);
     let inCh3 = false;
     const text = lines.map((l) => {
       if (/^\[\d+\] 第\d+章$/.test(l)) inCh3 = /第3章$/.test(l);
@@ -196,8 +200,7 @@ test('one chapter left untranslated inside an otherwise good batch is queued aga
 
 test('Resume also redoes chapters that were saved half in the original language', async () => {
   globalThis.fetch = async (url, init) => {
-    const text = JSON.parse(init.body).contents[0].parts[0].text.split('\n').slice(1)
-      .filter((l) => /^\[(T|\d+)\] /.test(l)).map((l) => l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line')).join('\n');
+    const text = inputLines(init).map((l) => l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line')).join('\n');
     return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), { status: 200 });
   };
   const id = await makeJob(2);
@@ -212,9 +215,8 @@ test('Resume also redoes chapters that were saved half in the original language'
 
 // ---------- final check ----------
 const { translationReport } = await import(`${EXT}/src/lib/job.js`);
-const okLine = (l) => l.replace(/^(\[(?:T|\d+)\] ).*$/, '$1EN:translated line');
+const okLine = (l) => l.replace(/^(\[\d+\] ).*$/, '$1EN:translated line');
 const reply = (text) => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), { status: 200 });
-const inputLines = (init) => JSON.parse(init.body).contents[0].parts[0].text.split('\n').slice(1).filter((l) => /^\[(T|\d+)\] /.test(l));
 
 test('final check gives failed chapters one more try before finishing', async () => {
   let failedOnce = false;
