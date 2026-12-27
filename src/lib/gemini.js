@@ -322,16 +322,21 @@ export class GeminiTranslator {
     // If a good share of the real sentences came back unchanged, treat the
     // answer as untranslated so it is retried (and split) instead of saved.
     const { considered, echoed } = countEchoed(input.paragraphs, parsed.paragraphs, this.scripts);
-    if (echoed && echoed >= Math.max(1, Math.ceil(considered * 0.3))) {
-      throw new GeminiError(`Gemini returned ${echoed} of ${considered} lines untranslated`, { kind: 'echo' });
-    }
-    if (missing) this.log(`${missing} line(s) missing from Gemini's answer; kept them untranslated`, 'warn');
-    return {
+    const result = {
       title: parsed.title,
       paragraphs: parsed.paragraphs.map((p, i) => p ?? input.paragraphs[i]),
       new_terms: parsed.terms,
       usage: json.usageMetadata,
     };
+    if (echoed && echoed >= Math.max(1, Math.ceil(considered * 0.3))) {
+      const first = input.paragraphs.find((p, i) => lineUntranslated(p, parsed.paragraphs[i], this.scripts));
+      const sample = first ? ` (e.g. "${first.slice(0, 40)}${first.length > 40 ? '…' : ''}")` : '';
+      const err = new GeminiError(`Gemini returned ${echoed} of ${considered} lines untranslated${sample}`, { kind: 'echo' });
+      err.partial = result; // the best answer so far, used if retries don't help
+      throw err;
+    }
+    if (missing) this.log(`${missing} line(s) missing from Gemini's answer; kept them untranslated`, 'warn');
+    return result;
   }
 
   // Call with rate limiting and retries. Throws GeminiError of kind
@@ -365,7 +370,9 @@ export class GeminiTranslator {
           if (attempt > 30) throw e;
           continue;
         }
-        if (e.kind === 'server' || ((e.kind === 'parse' || e.kind === 'echo') && attempt < 3)) {
+        // An untranslated answer gets one retry: if Gemini repeats the text
+        // twice it usually keeps doing so, and more retries only burn quota.
+        if (e.kind === 'server' || (e.kind === 'parse' && attempt < 3) || (e.kind === 'echo' && attempt < 2)) {
           if (attempt > 8) throw e;
           const wait = e.retryAfterMs ?? Math.min(300000, 2000 * 2 ** attempt) + Math.random() * 1000;
           this.log(`Gemini error (${e.message}); retry ${attempt} in ${Math.ceil(wait / 1000)}s`, 'warn');
@@ -379,7 +386,7 @@ export class GeminiTranslator {
 
   // Translate one chunk of paragraphs. If Gemini blocks or truncates the chunk,
   // split it in half and retry; a single blocked paragraph is kept untranslated.
-  async translateChunk({ title, paragraphs, glossary }, signal, onStatus) {
+  async translateChunk({ title, paragraphs, glossary }, signal, onStatus, depth = 0) {
     const input = { title, paragraphs, glossary: relevantGlossary(glossary, [title || '', ...paragraphs]) };
     try {
       const out = await this.call(input, signal, onStatus);
@@ -389,14 +396,26 @@ export class GeminiTranslator {
       return { title: out.title || '', paragraphs: tp, newTerms: Array.isArray(out.new_terms) ? out.new_terms : [], aligned: tp.length === paragraphs.length, kept };
     } catch (e) {
       if (!(e instanceof GeminiError) || !['blocked', 'truncated', 'parse', 'echo'].includes(e.kind)) throw e;
+      // Untranslated text: split once (it may be one bad chapter in a batch),
+      // but don't keep halving down to single paragraphs. That cost dozens of
+      // requests per chunk for text Gemini will not translate. Keep the best
+      // answer instead; the untranslated lines are flagged, retried by the
+      // final check, and listed before the EPUB is built.
+      if (e.kind === 'echo' && e.partial && (depth >= 1 || paragraphs.length <= 1)) {
+        const out = e.partial;
+        const tp = out.paragraphs.map((p) => String(p ?? ''));
+        const kept = new Set(out.paragraphs.flatMap((p, i) => (lineUntranslated(paragraphs[i], p, this.scripts) ? [i] : [])));
+        this.log(`Gemini would not translate ${kept.size} of ${paragraphs.length} paragraph(s); keeping them in the original language for now`, 'warn');
+        return { title: out.title || '', paragraphs: tp, newTerms: Array.isArray(out.new_terms) ? out.new_terms : [], aligned: tp.length === paragraphs.length, kept };
+      }
       if (paragraphs.length <= 1) {
         this.log(`Could not translate a paragraph (${e.message}); keeping original`, 'warn');
         return { title: '', paragraphs: paragraphs.slice(), newTerms: [], aligned: true, kept: new Set(paragraphs.length ? [0] : []) };
       }
       this.log(`${e.message}; splitting chunk of ${paragraphs.length} paragraphs`, 'warn');
       const mid = Math.ceil(paragraphs.length / 2);
-      const a = await this.translateChunk({ title, paragraphs: paragraphs.slice(0, mid), glossary }, signal, onStatus);
-      const b = await this.translateChunk({ paragraphs: paragraphs.slice(mid), glossary }, signal, onStatus);
+      const a = await this.translateChunk({ title, paragraphs: paragraphs.slice(0, mid), glossary }, signal, onStatus, depth + 1);
+      const b = await this.translateChunk({ paragraphs: paragraphs.slice(mid), glossary }, signal, onStatus, depth + 1);
       return {
         title: a.title, paragraphs: [...a.paragraphs, ...b.paragraphs],
         newTerms: [...a.newTerms, ...b.newTerms], aligned: a.aligned && b.aligned,
