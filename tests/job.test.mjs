@@ -311,3 +311,26 @@ test('Resume fixes chapters titled with the date/author line, and the final chec
   assert.equal(calls, 1, 'one request for the leftover title');
   assert.equal((await getJob(id)).status, 'done');
 });
+
+// ---------- text Gemini will not translate ----------
+test('a chapter Gemini never translates costs a bounded number of requests and ends as failed', async () => {
+  let calls = 0;
+  globalThis.fetch = async (url, init) => {
+    calls++;
+    return reply(inputLines(init).map((l) => (l.includes('段落1-') ? l : okLine(l))).join('\n'));
+  };
+  const id = await makeJob(3);
+  const chs = await listChapters(id);
+  chs[1].paragraphs = Array.from({ length: 36 }, (_, k) => `段落1-${k}`.repeat(10));
+  await putChapters(chs);
+  const r = new JobRunner(id);
+  await r.start({ ...settings, chunkChars: 100000, concurrency: 1 });
+  const after = await listChapters(id);
+  assert.equal(after[0].status, 'translated');
+  assert.equal(after[2].status, 'translated');
+  assert.equal(after[1].status, 'error');
+  assert.match(after[1].error, /original text/);
+  assert.equal((await getJob(id)).status, 'partial');
+  assert.ok(calls <= 30, `made ${calls} requests`);
+  assert.ok(r.logs.some((l) => /e\.g\. "段落1-/.test(l.msg)), 'log shows a sample of the text');
+});

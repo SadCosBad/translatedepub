@@ -595,13 +595,13 @@ export class JobRunner extends EventTarget {
         if (isMostlyUntranslated(ch.paragraphs, tParagraphs, this.translator.targetCode)) {
           // Never mark a chapter done when it is still in the original language.
           // Queue it again right away (it may have been one bad chapter in a
-          // batch that was otherwise fine); after 3 tries show it as failed.
+          // batch that was otherwise fine); after 2 tries show it as failed.
           ch.tParts = null; ch.chunks = null;
           ch.untranslatedTries = (ch.untranslatedTries || 0) + 1;
-          if (ch.untranslatedTries < 3) {
+          if (ch.untranslatedTries < 2) {
             this.log(`Chapter ${ch.index + 1} came back in the original language; translating it again`, 'warn');
           } else {
-            Object.assign(ch, { status: 'error', untranslatedTries: 0, error: 'Translation failed: Gemini kept returning the original text' });
+            Object.assign(ch, { status: 'error', untranslatedTries: 0, error: 'Translation failed: Gemini kept returning the original text. Open the chapter to check what was downloaded (it may be a block page or scrambled text).' });
             this.log(`Chapter ${ch.index + 1}: ${ch.error}`, 'error');
           }
         } else {

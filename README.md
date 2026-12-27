@@ -6,19 +6,16 @@ Example: open the chapter list of a Chinese web novel, click the extension, choo
 
 ## Install
 
-Download the extension first:
-1. On the [GitHub page](https://github.com/SadCosBad/translatedepub), click **Code > Download ZIP**.
-2. Unzip it somewhere you'll keep it (for example `Documents`). You get a folder named `translatedepub-main`.
-
 ### Chrome / Edge / Brave
-1. Open `chrome://extensions` (Edge: `edge://extensions`).
-2. Turn on **Developer mode** (top right).
-3. Click **Load unpacked** and pick the `translatedepub-main` folder (the one containing `manifest.json`).
-4. Pin the 📖 icon to the toolbar. The Settings page opens by itself.
+1. Unzip `chapterbound.zip` somewhere you'll keep it (for example `Documents/chapterbound`).
+2. Open `chrome://extensions` (Edge: `edge://extensions`).
+3. Turn on **Developer mode** (top right).
+4. Click **Load unpacked** and pick the unzipped `chapterbound` folder (the one containing `manifest.json`).
+5. Pin the 📖 icon to the toolbar. The Settings page opens by itself.
 
 ### Firefox
 Requires Firefox 140 or newer.
-1. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → pick `manifest.json` in the `translatedepub-main` folder.
+1. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → pick `manifest.json`.
 2. The Settings page opens by itself.
    (Temporary add-ons are removed when Firefox restarts. Your books are kept.)
 
@@ -80,7 +77,7 @@ To update Chapterbound without losing your books, replace the files in the same 
 ## Speed
 - **Thinking is set to minimal** by default. Translation doesn't need the model to "reason", and skipping that makes each answer come back much sooner.
 - **Bigger requests:** up to about 12,000 characters each. Free quotas count *requests*, not characters, so several short chapters are packed into one request (a typical 3,000-character Qidian chapter means about 3–4 chapters per request). Long chapters are split, and parallel workers can translate different parts of the same chapter at once.
-- **Compact answers:** Gemini replies in numbered lines (`[12] translated text`) instead of JSON. That means fewer output tokens and no quoting or escaping, and a line that goes missing is easy to spot. One or two missing lines are kept in the original language. If more are missing, that piece is retried or split. Every answer is also compared with the original: a sentence counts as untranslated if Gemini sent it back unchanged, or if most of its letters are still in a writing system the target language doesn't use (for example Chinese characters left in an English translation). If many sentences in an answer are untranslated, the piece is retried or split. A chapter that comes back mostly or partly untranslated, even inside an otherwise good batch, is queued again right away; after 3 tries it is marked failed (not translated) so you can see it and Resume tries it again.
+- **Compact answers:** Gemini replies in numbered lines (`[12] translated text`) instead of JSON. That means fewer output tokens and no quoting or escaping, and a line that goes missing is easy to spot. One or two missing lines are kept in the original language. If more are missing, that piece is retried or split. Every answer is also compared with the original: a sentence counts as untranslated if Gemini sent it back unchanged, or if most of its letters are still in a writing system the target language doesn't use (for example Chinese characters left in an English translation). If many sentences in an answer are untranslated, the piece is retried once and then split once; after that the untranslated sentences are kept in the original language for the final check instead of splitting further, so text Gemini refuses to translate can't eat your quota. The log shows the start of one such sentence so you can see what it was. A chapter that comes back mostly untranslated, even inside an otherwise good batch, is queued again right away; after 2 tries it is marked failed (not translated) so you can see it and Resume tries it again.
 
 **Final check.** When a run finishes, Chapterbound looks at the whole book again: failed chapters get one more round, and any chapter title or paragraph still in the original language inside an otherwise translated chapter is sent to Gemini again on its own. Whatever is still untranslated after that is listed in the log ("Final check: …") and the book shows "Done with errors" instead of "Done". When you press **Download EPUB** and something is still untranslated, it tells you which chapters and asks before building. "Posted on / author" lines such as `2019-07-20 作者： …` are removed from the text and never used as a chapter title. Chapters an older version saved in the original language are found and re-translated on the next Resume.
 - **Adaptive parallelism:** up to 4 requests at once by default (8 max). This is halved whenever Google answers "too many requests" and raised again after a run of successes. The requests-per-minute limit is always respected.
