@@ -92,7 +92,7 @@ export class JobRunner extends EventTarget {
     this.chapters = await listChapters(this.jobId);
     // Chapters left in an error state get another try on resume.
     for (const ch of this.chapters) {
-      if (ch.status === 'error') { ch.status = ch.paragraphs?.length ? 'fetched' : 'pending'; ch.error = ''; }
+      if (ch.status === 'error') { Object.assign(ch, retryPatch(ch)); await putChapter(ch); }
       // Paid chapters get another try (the user may have logged in / subscribed since).
       if (ch.status === 'locked') { ch.status = 'pending'; ch.error = ''; }
       if (ch.paragraphs?.length) await this.repairMetaLines(ch);
@@ -104,6 +104,7 @@ export class JobRunner extends EventTarget {
         this.log(`Chapter ${ch.index + 1} was saved in the original language; it will be translated again`, 'warn');
       }
     }
+    await this.redownloadDuplicates();
     this.log(`Started (${this.chapters.length} chapters known)`);
     const doTranslate = this.job.targetLang && this.job.targetLang !== 'none';
     if (doTranslate) {
@@ -217,6 +218,44 @@ export class JobRunner extends EventTarget {
     await putChapter(ch);
   }
 
+  // Several chapters saved with exactly the same text were not captured
+  // properly (seen when background-tab mode read the wrong part of a page).
+  // Download them again, and go back to direct download if tab mode was only
+  // switched on automatically.
+  async redownloadDuplicates() {
+    const groups = new Map();
+    for (const c of this.chapters) {
+      if (c.skip || !c.paragraphs?.length) continue;
+      const key = c.paragraphs.join('\n');
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(c);
+    }
+    // Three or more identical chapters, downloaded in tab mode: not real text.
+    const tabMode = (this.job.fetchMode || this.settings.fetchMode) === 'tab';
+    const dups = tabMode ? [...groups.values()].filter((g) => g.length >= 3).flat() : [];
+    this.textIndex = new Map();
+    for (const [key, g] of groups) if (!dups.includes(g[0])) this.textIndex.set(key, g.map((c) => c.index));
+    if (!dups.length) return;
+    this.log(`${dups.length} chapters were saved with identical text (${dups.slice(0, 10).map((c) => c.index + 1).join(', ')}${dups.length > 10 ? '…' : ''}); downloading them again`, 'warn');
+    for (const c of dups) {
+      Object.assign(c, { status: 'pending', error: '', paragraphs: null, tParts: null, chunks: null, tParagraphs: null, tTitle: null, untranslatedTries: 0 });
+      await putChapter(c);
+    }
+    if (this.job.autoTab && this.job.fetchMode === 'tab') {
+      this.job.fetchMode = 'fetch';
+      this.job.autoTab = false;
+      await this.saveJob();
+      this.log('Going back to direct download for this book (background-tab mode picked up the wrong text)', 'warn');
+    }
+  }
+
+  // Typical chapter length (characters) of the other downloaded chapters.
+  medianLength(except) {
+    const lens = this.chapters.filter((c) => c !== except && c.paragraphs?.length && !c.skip)
+      .map((c) => c.paragraphs.join('').length).sort((a, b) => a - b);
+    return lens.length >= 5 ? lens[Math.floor(lens.length / 2)] : 0;
+  }
+
   // Run the download loop and the translation workers until they all stop.
   // Returns the first real error (not a pause), if any.
   async runLoops(doTranslate, first) {
@@ -239,7 +278,7 @@ export class JobRunner extends EventTarget {
     if (retry.length) {
       this.log(`Final check: trying ${retry.length} failed chapter(s) once more`);
       for (const ch of retry) {
-        Object.assign(ch, { status: ch.paragraphs?.length ? 'fetched' : 'pending', error: '', tParts: null, chunks: null, untranslatedTries: 0 });
+        Object.assign(ch, retryPatch(ch));
         await putChapter(ch);
       }
       const fatal = await this.runLoops(true, false);
@@ -322,14 +361,31 @@ export class JobRunner extends EventTarget {
     const opts = this.job.selectors || {};
     let { doc, finalUrl } = await this.loadDoc(ch.url);
     let ex = extractChapter(doc, finalUrl, opts);
-    if (!this.renderer && (!ex.paragraphs.length || ex.paragraphs.join('').length < 100) && !ex.locked) {
-      // Probably a JavaScript-built page or an anti-bot check: switch this book to tab rendering.
-      this.log('Direct download found no text; switching to “Render in background tab” mode', 'warn');
+    const directLen = ex.paragraphs.join('').length;
+    if (!this.renderer && directLen < 100 && !ex.locked) {
+      // Probably a JavaScript-built page or an anti-bot check. But it can also
+      // be a genuinely short chapter (an author's note), so only switch the
+      // book to tab rendering if the rendered page really has more text.
       this.renderer = new TabRenderer();
-      this.job.fetchMode = 'tab';
-      await this.saveJob();
-      ({ doc, finalUrl } = await this.loadDoc(ch.url));
-      ex = extractChapter(doc, finalUrl, opts);
+      let tab = null;
+      try {
+        const r = await this.loadDoc(ch.url);
+        tab = { ...r, ex: extractChapter(r.doc, r.finalUrl, opts) };
+      } catch (e) {
+        if (e.name === 'AbortError') throw e;
+      }
+      const tabLen = tab ? tab.ex.paragraphs.join('').length : 0;
+      if (tab && tabLen >= 100 && tabLen > directLen * 2) {
+        this.log('Direct download found no text; switching to “Render in background tab” mode', 'warn');
+        this.job.fetchMode = 'tab';
+        this.job.autoTab = true;
+        await this.saveJob();
+        ({ doc, finalUrl, ex } = tab);
+      } else {
+        this.renderer.close?.();
+        this.renderer = null;
+        if (directLen) this.log(`Chapter ${ch.index + 1} is very short (${directLen} characters); keeping it as it is`, 'warn');
+      }
     }
     const paragraphs = [...ex.paragraphs];
     const hint = ch.titleHint && !isMetaLine(ch.titleHint) ? ch.titleHint : '';
@@ -403,8 +459,30 @@ export class JobRunner extends EventTarget {
         if (!(await hasAccess([ch.url]))) {
           throw new Error(`Chapterbound has no permission to read ${new URL(ch.url).hostname}. Press Resume and click “Allow” when asked.`);
         }
-        const r = await this.fetchChapter(ch);
+        let r = await this.fetchChapter(ch);
+        // Much shorter than the chapters around it: often a page that had not
+        // finished loading. Try once more before keeping it.
+        const median = this.medianLength(ch);
+        const len = r.paragraphs.join('').length;
+        if (median && len < median * 0.3 && !r.locked) {
+          await sleep(3000, signal);
+          const again = await this.fetchChapter(ch);
+          if (again.paragraphs.join('').length > len) r = again;
+          if (r.paragraphs.join('').length < median * 0.3) {
+            this.log(`Chapter ${i + 1} is much shorter than the others (${r.paragraphs.join('').length} vs about ${median} characters). Check it on the site; if text is missing, use “Download again” on failed chapters.`, 'warn');
+          }
+        }
         if (!r.paragraphs.length) throw new Error('No text found on page (try "Render in tab" mode or set a content selector)');
+        // The same text as another chapter: the page did not load properly
+        // (a placeholder, a sidebar or a block page), not the chapter.
+        // Only checked in background-tab mode, where it was seen; a site can
+        // legitimately post the same short notice twice.
+        const key = r.paragraphs.join('\n');
+        const twins = (this.textIndex?.get(key) || []).filter((x) => x !== ch.index);
+        if (this.renderer && twins.length >= 2 && !r.locked) {
+          throw new Error(`Same text as chapters ${twins.slice(0, 3).map((x) => x + 1).join(', ')}; the page probably did not load properly. Press Resume to download it again.`);
+        }
+        this.textIndex?.set(key, [...twins, ch.index]);
         Object.assign(ch, { title: r.title, paragraphs: r.paragraphs, nextUrl: r.nextUrl, status: r.locked ? 'locked' : 'fetched', error: '' });
         if (r.locked) {
           ch.error = 'Paid / locked chapter: only a preview is visible. Log in (and subscribe) on the site in this browser, then press Resume.';
@@ -625,6 +703,16 @@ export class JobRunner extends EventTarget {
       this.job.glossary = mergeGlossary(this.job.glossary || [], terms);
     }
   }
+}
+
+// How a failed chapter is retried. If Gemini would not translate it, the
+// saved text is probably not the real chapter (a half-loaded page, a notice
+// or scrambled text), so download it again instead of re-sending it.
+export function retryPatch(ch) {
+  const redownload = !ch.paragraphs?.length || /original text/.test(ch.error || '');
+  return redownload
+    ? { status: 'pending', error: '', paragraphs: null, tParts: null, chunks: null, tParagraphs: null, tTitle: null, untranslatedTries: 0 }
+    : { status: 'fetched', error: '', tParts: null, chunks: null, untranslatedTries: 0 };
 }
 
 // True when most real sentences of a chapter are identical to the original.

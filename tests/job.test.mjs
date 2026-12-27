@@ -1,5 +1,7 @@
-// Run from the repo root: npm i --no-save fake-indexeddb && EXT_DIR="$PWD" node --test tests/job.test.mjs
+// Run from the repo root: npm i --no-save fake-indexeddb linkedom && EXT_DIR="$PWD" node --test tests/job.test.mjs
 import 'fake-indexeddb/auto';
+import { DOMParser } from 'linkedom';
+globalThis.DOMParser = DOMParser;
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -316,6 +318,9 @@ test('Resume fixes chapters titled with the date/author line, and the final chec
 test('a chapter Gemini never translates costs a bounded number of requests and ends as failed', async () => {
   let calls = 0;
   globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith('https://example.com/')) { // the chapter page, downloaded again
+      return new Response(`<html><body><h1>第2章</h1><div id="content">${Array.from({ length: 36 }, (_, k) => `<p>${`段落1-${k}`.repeat(10)}</p>`).join('')}</div></body></html>`, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    }
     calls++;
     return reply(inputLines(init).map((l) => (l.includes('段落1-') ? l : okLine(l))).join('\n'));
   };
@@ -333,4 +338,28 @@ test('a chapter Gemini never translates costs a bounded number of requests and e
   assert.equal((await getJob(id)).status, 'partial');
   assert.ok(calls <= 30, `made ${calls} requests`);
   assert.ok(r.logs.some((l) => /e\.g\. "段落1-/.test(l.msg)), 'log shows a sample of the text');
+});
+
+test('chapters saved with identical text are downloaded again, and auto tab mode is turned off', async () => {
+  const pages = new Map();
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith('https://example.com/')) {
+      const i = Number(String(url).split('/').pop());
+      pages.set(i, (pages.get(i) || 0) + 1);
+      return new Response(`<html><body><h1>第${i + 1}章</h1><div id="content">${Array.from({ length: 6 }, (_, k) => `<p>${`真正的段落${i}-${k}`.repeat(8)}</p>`).join('')}</div></body></html>`, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    }
+    return reply(inputLines(init).map(okLine).join('\n'));
+  };
+  const id = await makeJob(4);
+  const job = await getJob(id); job.fetchMode = 'tab'; job.autoTab = true; await putJob(job);
+  const chs = await listChapters(id);
+  const junk = ['推荐 阅读 列表 一', '推荐 阅读 列表 二'];
+  for (const k of [1, 2, 3]) { chs[k].paragraphs = junk.slice(); chs[k].status = 'translated'; chs[k].tParagraphs = ['EN:a', 'EN:b']; }
+  await putChapters(chs);
+  const r = new JobRunner(id);
+  await r.start(settings);
+  const after = await listChapters(id);
+  assert.deepEqual([...pages.keys()].sort(), [1, 2, 3], 'only the duplicates were downloaded again');
+  assert.ok(after.slice(1).every((c) => c.status === 'translated' && c.paragraphs[0].startsWith('真正的段落')), after.map((c) => c.status + ':' + c.error).join(' | '));
+  assert.equal((await getJob(id)).fetchMode, 'fetch');
 });
