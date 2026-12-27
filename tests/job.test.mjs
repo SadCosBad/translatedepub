@@ -365,3 +365,44 @@ test('chapters saved with identical text are downloaded again, and auto tab mode
   assert.ok(after.slice(1).every((c) => c.status === 'translated' && c.paragraphs[0].startsWith('真正的段落')), after.map((c) => c.status + ':' + c.error).join(' | '));
   assert.equal((await getJob(id)).fetchMode, 'fetch');
 });
+
+// ---------- hard time limit and diagnosis ----------
+test('a piece that hangs is skipped after the time limit, the run moves on, and it is retried at the end', async () => {
+  let hung = false;
+  globalThis.fetch = async (url, init) => {
+    const lines = inputLines(init);
+    if (!hung && lines.some((l) => l.includes('段落1-0'))) {
+      hung = true;
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError'))));
+    }
+    return reply(lines.map(okLine).join('\n'));
+  };
+  const id = await makeJob(3);
+  const r = new JobRunner(id);
+  const t0 = Date.now();
+  await r.start({ ...settings, chunkChars: 100, concurrency: 2, unitTimeoutMin: 0.01 });
+  const chs = await listChapters(id);
+  assert.ok(hung);
+  assert.ok(r.logs.some((l) => /Chapter 2: Skipped/.test(l.msg)), 'skipped and logged');
+  assert.ok(chs.every((c) => c.status === 'translated'), chs.map((c) => c.status).join());
+  assert.equal((await getJob(id)).status, 'done');
+  assert.ok(Date.now() - t0 < 5000);
+});
+
+test('chapters still failing at the end get a diagnosis', async () => {
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith('https://example.com/')) {
+      return new Response('<html><body><div id="content"><p>更新要晚点了。不好意思各位，事情今天就能处理完。</p></div></body></html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    }
+    return reply(inputLines(init).map((l) => (l.includes('更新') ? l : okLine(l))).join('\n'));
+  };
+  const id = await makeJob(6);
+  const chs = await listChapters(id);
+  chs[2].paragraphs = ['更新要晚点了。不好意思各位，事情今天就能处理完。'];
+  await putChapters(chs);
+  const r = new JobRunner(id);
+  await r.start({ ...settings, chunkChars: 100 });
+  const c = (await listChapters(id))[2];
+  assert.match(c.diagnosis || '', /Very short/, r.logs.map((l) => l.msg).slice(-6).join(' | '));
+  assert.ok(r.logs.some((l) => /^Diagnosis, chapter 3: Very short/.test(l.msg)));
+});

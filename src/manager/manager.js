@@ -5,7 +5,7 @@ import { extractChapter, findChapterLinks, extractBookMeta, absUrl } from '../li
 import { listModels } from '../lib/gemini.js';
 import { hasAccess, requestAccess, hasAllSites, requestAllSites, removeAllSites } from '../lib/perms.js';
 import { planContinuation, appendChapters, extendFollow, bookParts } from '../lib/continue.js';
-import { JobRunner, jobProgress, exportEpub, resetChapters, translationReport, describeReport } from '../lib/job.js';
+import { JobRunner, jobProgress, exportEpub, resetChapters, translationReport, describeReport, retryPatch } from '../lib/job.js';
 
 const app = document.getElementById('app');
 const $ = (id) => document.getElementById(id);
@@ -598,7 +598,7 @@ async function showJob(id, autoStart = false, more = false) {
       if (box.closest('details').open) {
         box.replaceChildren(...chapters.map((c) => el('div', {},
           el('span', { class: 'idx' }, String(c.index + 1)),
-          el('span', { class: 't', title: c.error || c.url }, (c.tTitle && c.status === 'translated' ? c.tTitle : c.title || c.titleHint || c.url)),
+          el('span', { class: 't', title: [c.error, c.diagnosis].filter(Boolean).join('\n') || c.url }, (c.tTitle && c.status === 'translated' ? c.tTitle : c.title || c.titleHint || c.url)),
           el('span', { class: `st ${c.status}` }, c.status === 'error' ? 'failed' : c.status === 'locked' ? '🔒 locked' : c.status === 'fetched' && translating() ? 'downloaded' : c.status),
           (/^https?:/i.test(c.url) ? el('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer' }, '↗') : ''))));
       }
@@ -636,7 +636,7 @@ async function showJob(id, autoStart = false, more = false) {
     render();
   };
   $('j-retry').onclick = whenStopped(async () => {
-    const n = await resetChapters(id, (c) => c.status === 'error', (c) => ({ status: c.paragraphs?.length ? 'fetched' : 'pending', error: '' }));
+    const n = await resetChapters(id, (c) => c.status === 'error', (c) => ({ ...retryPatch(c), diagnosis: '' }));
     runner.log(`${n} failed chapter(s) queued again. Press Resume.`);
   });
   $('j-retranslate').onclick = whenStopped(async () => {
